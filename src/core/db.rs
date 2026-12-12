@@ -6,21 +6,18 @@ use crate::core::cache_cleanup::{
 };
 use crate::core::filters::ClipboardFilters;
 use crate::core::html_text::FRAGMENT_MARKER;
-use crate::core::types::{ClipboardItem, ContentType, FileData, TagInfo};
+use crate::core::types::{ClipboardItem, ContentType, FileData};
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use uuid::Uuid;
 
 /// Statistics returned by [`Database::merge_from`].
 #[derive(Debug, Default)]
 pub struct MergeStats {
     pub items_added: usize,
     pub items_updated: usize,
-    pub tags_added: usize,
-    pub tags_updated: usize,
 }
 
 /// Titlebar filter availability + clearable count, loaded in a single
@@ -95,10 +92,7 @@ const STALE_OBSERVATION_COUNT_MAX: i64 = 1_000;
 const MAINTENANCE_DELETABLE_PREDICATE: &str = "meta_type != 'transfer' \
      AND is_favorite = 0 \
      AND custom_hotkey = '' \
-     AND note = '' \
-     AND NOT EXISTS ( \
-         SELECT 1 FROM item_tags WHERE item_tags.item_id = clipboard_items.id \
-     )";
+     AND note = ''";
 
 /// Predicate selecting the rows a "clear clipboard history" call deletes.
 /// Each `include_*` flag turns one protection off instead of deleting that
@@ -106,22 +100,7 @@ const MAINTENANCE_DELETABLE_PREDICATE: &str = "meta_type != 'transfer' \
 /// unless the user opts in.
 const CLEAR_HISTORY_SELECTION_PREDICATE: &str = "meta_type != 'transfer' \
      AND (?1 OR is_favorite = 0) \
-     AND (?2 OR NOT EXISTS ( \
-         SELECT 1 FROM item_tags WHERE item_tags.item_id = clipboard_items.id \
-     )) \
-     AND (?3 OR note = '')";
-
-pub fn legacy_tag_uid(name: &str) -> String {
-    Uuid::new_v5(
-        &Uuid::NAMESPACE_OID,
-        format!("clippi-tag:{name}").as_bytes(),
-    )
-    .to_string()
-}
-
-fn new_tag_uid() -> String {
-    Uuid::new_v4().to_string()
-}
+     AND (?2 OR note = '')";
 
 fn source_app_icon_cache_key(app_name: &str) -> Option<String> {
     let safe: String = app_name
@@ -224,6 +203,19 @@ impl Database {
         Ok(db)
     }
 
+    /// Connect a background analysis job to an already initialized database.
+    /// Never create/migrate a database or scan history for startup cleanup here.
+    pub fn open_worker(path: &str) -> SqlResult<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "cache_size", -512)?;
+        Ok(Self {
+            conn,
+            source_app_cache: RefCell::new(None),
+            titlebar_stats_cache: RefCell::new(None),
+        })
+    }
+
     /// Flush WAL to main database file before copy/migration.
     pub fn checkpoint(&self) -> SqlResult<()> {
         self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -255,9 +247,6 @@ impl Database {
     /// the caller, and logs how long it took.
     ///
     /// Best-effort: a busy database is reported and left for the next attempt.
-    /// `trim_working_set_after` only *requests* the working-set trim; the UI
-    /// poll loop performs it after this thread has exited (see
-    /// [`crate::platform::util::request_working_set_trim`]).
     pub fn spawn_background_checkpoint(
         db_path: &str,
         reason: &'static str,
@@ -294,13 +283,7 @@ impl Database {
                     log::warn!("db checkpoint failed reason={reason} ms={elapsed} err={error}")
                 }
             }
-            if trim_working_set_after {
-                // Deferred to the UI thread deliberately: trimming from inside
-                // this thread keeps its own stack and buffers in the working
-                // set, which leaves the process a few MB higher than it needs
-                // to be.
-                crate::platform::util::request_working_set_trim();
-            }
+            if trim_working_set_after { crate::platform::util::request_working_set_trim(); }
         });
     }
 
@@ -330,24 +313,6 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_content_type ON clipboard_items(content_type);
             CREATE INDEX IF NOT EXISTS idx_is_favorite ON clipboard_items(is_favorite);",
         )?;
-        // --- Tags tables ---
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tags (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                uid TEXT NOT NULL DEFAULT '',
-                name TEXT NOT NULL UNIQUE,
-                color TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS item_tags (
-                tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-                item_id INTEGER NOT NULL REFERENCES clipboard_items(id) ON DELETE CASCADE,
-                used_at TEXT NOT NULL,
-                PRIMARY KEY (tag_id, item_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_item_tags_item ON item_tags(item_id);
-            CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);",
-        )?;
         // Tombstone tables for sync deletion propagation
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS deleted_items (
@@ -357,14 +322,6 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_del_items_hash ON deleted_items(content_hash);
             CREATE INDEX IF NOT EXISTS idx_del_items_at ON deleted_items(deleted_at);
-            CREATE TABLE IF NOT EXISTS deleted_tags (
-                uid TEXT NOT NULL DEFAULT '',
-                name TEXT NOT NULL,
-                deleted_at TEXT NOT NULL,
-                device_name TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_del_tags_name ON deleted_tags(name);
-            CREATE INDEX IF NOT EXISTS idx_del_tags_at ON deleted_tags(deleted_at);
             CREATE TABLE IF NOT EXISTS unfavorited_items (
                 content_hash INTEGER NOT NULL,
                 unfavorited_at TEXT NOT NULL,
@@ -390,7 +347,11 @@ impl Database {
 
         crate::core::migration::run_db_migrations(&self.conn)?;
         self.conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_source_app ON clipboard_items(source_app_name);",
+            "CREATE INDEX IF NOT EXISTS idx_source_app ON clipboard_items(source_app_name);
+             CREATE INDEX IF NOT EXISTS idx_prunable_items
+             ON clipboard_items(id, meta_type, is_favorite, custom_hotkey, note)
+             WHERE meta_type != 'transfer' AND is_favorite = 0
+               AND custom_hotkey = '' AND note = '';",
         )?;
         Ok(())
     }
@@ -412,8 +373,8 @@ impl Database {
         // item now exists locally with a real captured path. (Sync merge uses
         // insert_sync_item_raw / update_sync_item instead and is unaffected.)
         let changed = self.conn.execute(
-            "UPDATE clipboard_items SET updated_at = ?1, content_type = ?3, image_path = ?4, rich_data = ?5, file_data = ?6, image_width = ?7, image_height = ?8, size = ?9, meta_type = ?10, existence_observed_at = CASE WHEN ?11 = '' THEN existence_observed_at ELSE ?11 END, sync_pending = 0 WHERE content_hash = ?2",
-            params![item.updated_at.to_rfc3339(), item.content_hash as i64, item.content_type.as_str(), item.image_path, item.rich_data, item.file_data, item.image_width as i64, item.image_height as i64, item.size, item.meta_type, item.existence_observed_at],
+            "UPDATE clipboard_items SET updated_at = ?1, full_text = ?12, content_type = ?3, image_path = ?4, rich_data = ?5, file_data = ?6, image_width = ?7, image_height = ?8, size = ?9, meta_type = ?10, existence_observed_at = CASE WHEN ?11 = '' THEN existence_observed_at ELSE ?11 END, sync_pending = 0 WHERE content_hash = ?2",
+            params![item.updated_at.to_rfc3339(), item.content_hash as i64, item.content_type.as_str(), item.image_path, item.rich_data, item.file_data, item.image_width as i64, item.image_height as i64, item.size, item.meta_type, item.existence_observed_at, item.full_text],
         )?;
         if changed == 0 {
             self.conn.execute(
@@ -555,12 +516,7 @@ impl Database {
         limit: usize,
         order_by: &str,
     ) -> SqlResult<Vec<ClipboardItem>> {
-        self.load_filtered_inner_with_columns(
-            filters,
-            Some(limit),
-            order_by,
-            &list_item_select_columns(),
-        )
+        self.load_filtered_list_page(filters, limit, 0, order_by)
     }
 
     fn load_filtered_inner(
@@ -595,26 +551,33 @@ impl Database {
         items.collect()
     }
 
-    pub fn load_filtered_page(
-        &self,
-        filters: &ClipboardFilters,
-        limit: usize,
-        offset: usize,
-        order_by: &str,
-    ) -> SqlResult<Vec<ClipboardItem>> {
+    /// Lightweight history rows, with the same deterministic order on every page.
+    pub fn load_filtered_list_page(&self, filters: &ClipboardFilters, limit: usize,
+        offset: usize, order_by: &str) -> SqlResult<Vec<ClipboardItem>> {
+        self.load_filtered_page_with_columns(filters, limit, offset, order_by, &list_item_select_columns())
+    }
+
+    /// Detect writes from both this connection and background connections.
+    pub fn data_revision(&self) -> SqlResult<(i64, u64)> {
+        let version = self.conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok((version, self.conn.total_changes()))
+    }
+
+    pub fn load_filtered_page(&self, filters: &ClipboardFilters, limit: usize,
+        offset: usize, order_by: &str) -> SqlResult<Vec<ClipboardItem>> {
+        self.load_filtered_page_with_columns(filters, limit, offset, order_by, &item_select_columns())
+    }
+
+    fn load_filtered_page_with_columns(&self, filters: &ClipboardFilters, limit: usize,
+        offset: usize, order_by: &str, columns: &str) -> SqlResult<Vec<ClipboardItem>> {
         let order_col = Self::validate_order_by(order_by);
-        let (where_clause, mut filter_params) = filters.db_where();
-        let columns = item_select_columns();
-        let query = format!(
-            "SELECT {columns}
-             FROM clipboard_items {} ORDER BY {} DESC LIMIT ? OFFSET ?",
-            where_clause, order_col
-        );
-        filter_params.push((limit as i64).into());
-        filter_params.push((offset as i64).into());
-        let mut stmt = self.conn.prepare(&query)?;
-        let items = stmt.query_map(rusqlite::params_from_iter(filter_params), row_to_item)?;
-        items.collect()
+        let (where_clause, mut params) = filters.db_where();
+        let sql = format!("SELECT {columns} FROM clipboard_items {where_clause} ORDER BY {order_col} DESC, id ASC LIMIT ? OFFSET ?");
+        params.push((limit as i64).into());
+        params.push((offset as i64).into());
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(params), row_to_item)?;
+        rows.collect()
     }
 
     pub fn get_by_id(&self, id: i64) -> SqlResult<Option<ClipboardItem>> {
@@ -683,6 +646,37 @@ impl Database {
         Ok(())
     }
 
+    /// Apply background metadata without overwriting remarks edited meanwhile
+    /// or restoring an entry that was deleted/unfavorited during the request.
+    pub fn fill_favorite_title(&self, hash: u64, title: &str) -> SqlResult<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<(i64, String, String)> = tx.query_row(
+            "SELECT id, note, rich_data FROM clipboard_items WHERE content_hash = ?1 AND is_favorite = 1",
+            params![hash as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let Some((id, mut note, rich_data)) = existing else {
+            return Ok(false);
+        };
+        let mut rich = crate::core::types::RichData::from_json(&rich_data);
+        let missing_note = note.is_empty();
+        let missing_title = rich.page_title.as_deref().is_none_or(str::is_empty);
+        if !missing_note && !missing_title {
+            return Ok(false);
+        }
+        if missing_note {
+            note = title.to_string();
+        }
+        if missing_title {
+            rich.page_title = Some(title.to_string());
+        }
+        tx.execute(
+            "UPDATE clipboard_items SET note = ?1, rich_data = ?2, updated_at = ?3 WHERE id = ?4",
+            params![note, rich.to_json(), chrono::Utc::now().to_rfc3339(), id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn set_item_hotkey(&self, id: i64, hotkey: &str, format: &str) -> SqlResult<()> {
         self.conn.execute(
             "UPDATE clipboard_items SET custom_hotkey = ?1, custom_hotkey_format = ?2 WHERE id = ?3",
@@ -743,14 +737,13 @@ impl Database {
     pub fn count_clearable_history(
         &self,
         include_favorites: bool,
-        include_tagged: bool,
         include_noted: bool,
     ) -> SqlResult<u32> {
         self.conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM clipboard_items WHERE {CLEAR_HISTORY_SELECTION_PREDICATE}"
             ),
-            params![include_favorites, include_tagged, include_noted],
+            params![include_favorites, include_noted],
             |row| row.get::<_, i64>(0).map(|count| count as u32),
         )
     }
@@ -789,273 +782,10 @@ impl Database {
         Ok(updated > 0)
     }
 
-    // --- ── Tag CRUD ── ---
-
-    pub fn create_tag(&self, name: &str, color: &str) -> SqlResult<i64> {
-        let now = chrono::Utc::now().to_rfc3339();
-        let uid = new_tag_uid();
-        // --- Clear any existing tombstone — the user is recreating a tag ---
-        // --- that was previously deleted. ---
-        let _ = self.remove_tag_tombstone(&uid, name);
-        self.conn.execute(
-            "INSERT INTO tags (uid, name, color, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params![uid, name, color, now],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    pub fn delete_tag(&mut self, tag_id: i64) -> SqlResult<()> {
-        let tx = self.conn.transaction()?;
-        // --- Touch affected items before removing the associations ---
-        tx.execute(
-            "UPDATE clipboard_items SET updated_at = ?1
-             WHERE id IN (SELECT item_id FROM item_tags WHERE tag_id = ?2)",
-            rusqlite::params![chrono::Utc::now().to_rfc3339(), tag_id],
-        )?;
-        tx.execute("DELETE FROM item_tags WHERE tag_id = ?1", params![tag_id])?;
-        tx.execute("DELETE FROM tags WHERE id = ?1", params![tag_id])?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn update_tag(&self, tag_id: i64, name: &str, color: &str) -> SqlResult<()> {
-        let now = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE tags SET name = ?1, color = ?2, updated_at = ?3 WHERE id = ?4",
-            params![name, color, now, tag_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_all_tags(&self) -> SqlResult<Vec<TagInfo>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, uid, name, color, updated_at FROM tags ORDER BY id DESC")?;
-        let rows = stmt.query_map([], |row| {
-            let updated_str: String = row.get::<_, String>(4).unwrap_or_default();
-            Ok(TagInfo {
-                id: row.get(0)?,
-                uid: row.get(1)?,
-                name: row.get(2)?,
-                color: row.get(3)?,
-                updated_at: updated_str,
-            })
-        })?;
-        rows.collect()
-    }
-
-    pub fn get_tags_for_item(&self, item_id: i64) -> SqlResult<Vec<TagInfo>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT t.id, t.uid, t.name, t.color, t.updated_at FROM tags t \
-             INNER JOIN item_tags it ON t.id = it.tag_id \
-             WHERE it.item_id = ?1 ORDER BY it.used_at DESC",
-        )?;
-        let rows = stmt.query_map(params![item_id], |row| {
-            let updated_str: String = row.get::<_, String>(4).unwrap_or_default();
-            Ok(TagInfo {
-                id: row.get(0)?,
-                uid: row.get(1)?,
-                name: row.get(2)?,
-                color: row.get(3)?,
-                updated_at: updated_str,
-            })
-        })?;
-        rows.collect()
-    }
-
-    pub fn get_tags_for_items(
-        &self,
-        item_ids: &[i64],
-    ) -> SqlResult<std::collections::HashMap<i64, Vec<TagInfo>>> {
-        let mut map: std::collections::HashMap<i64, Vec<TagInfo>> =
-            std::collections::HashMap::new();
-        if item_ids.is_empty() {
-            return Ok(map);
-        }
-        let placeholders: Vec<String> = item_ids.iter().map(|_| "?".to_string()).collect();
-        let query = format!(
-            "SELECT it.item_id, t.id, t.uid, t.name, t.color, t.updated_at FROM tags t \
-             INNER JOIN item_tags it ON t.id = it.tag_id \
-             WHERE it.item_id IN ({}) ORDER BY it.used_at DESC",
-            placeholders.join(",")
-        );
-        let mut stmt = self.conn.prepare(&query)?;
-        let params: Vec<rusqlite::types::Value> = item_ids.iter().map(|&id| (id).into()).collect();
-        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-            let updated_str: String = row.get::<_, String>(5).unwrap_or_default();
-            Ok((
-                row.get::<_, i64>(0)?,
-                TagInfo {
-                    id: row.get(1)?,
-                    uid: row.get(2)?,
-                    name: row.get(3)?,
-                    color: row.get(4)?,
-                    updated_at: updated_str,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (item_id, tag) = row?;
-            map.entry(item_id).or_default().push(tag);
-        }
-        Ok(map)
-    }
-
-    pub fn add_item_tag(&self, item_id: i64, tag_id: i64) -> SqlResult<()> {
-        let now = chrono::Utc::now().to_rfc3339();
-        let changed = self.conn.execute(
-            "INSERT OR IGNORE INTO item_tags (tag_id, item_id, used_at) VALUES (?1, ?2, ?3)",
-            params![tag_id, item_id, now],
-        )?;
-        if changed > 0 {
-            self.touch_item(item_id)?;
-        }
-        Ok(())
-    }
-
-    pub fn remove_item_tag(&self, item_id: i64, tag_id: i64) -> SqlResult<()> {
-        let deleted = self.conn.execute(
-            "DELETE FROM item_tags WHERE tag_id = ?1 AND item_id = ?2",
-            params![tag_id, item_id],
-        )?;
-        if deleted > 0 {
-            self.touch_item(item_id)?;
-        }
-        Ok(())
-    }
-
-    pub fn clear_item_tags(&self, item_id: i64) -> SqlResult<()> {
-        let deleted = self
-            .conn
-            .execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])?;
-        if deleted > 0 {
-            self.touch_item(item_id)?;
-        }
-        Ok(())
-    }
-
-    pub fn get_tag_by_name(&self, name: &str) -> SqlResult<Option<TagInfo>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, uid, name, color, updated_at FROM tags WHERE name = ?1")?;
-        let mut rows = stmt.query(params![name])?;
-        if let Some(row) = rows.next()? {
-            let updated_str: String = row.get::<_, String>(4).unwrap_or_default();
-            Ok(Some(TagInfo {
-                id: row.get(0)?,
-                uid: row.get(1)?,
-                name: row.get(2)?,
-                color: row.get(3)?,
-                updated_at: updated_str,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn get_tag_by_uid(&self, uid: &str) -> SqlResult<Option<TagInfo>> {
-        if uid.is_empty() {
-            return Ok(None);
-        }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, uid, name, color, updated_at FROM tags WHERE uid = ?1")?;
-        let mut rows = stmt.query(params![uid])?;
-        if let Some(row) = rows.next()? {
-            let updated_str: String = row.get::<_, String>(4).unwrap_or_default();
-            Ok(Some(TagInfo {
-                id: row.get(0)?,
-                uid: row.get(1)?,
-                name: row.get(2)?,
-                color: row.get(3)?,
-                updated_at: updated_str,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn get_tag_by_id(&self, id: i64) -> SqlResult<Option<TagInfo>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, uid, name, color, updated_at FROM tags WHERE id = ?1")?;
-        let mut rows = stmt.query(params![id])?;
-        if let Some(row) = rows.next()? {
-            let updated_str: String = row.get::<_, String>(4).unwrap_or_default();
-            Ok(Some(TagInfo {
-                id: row.get(0)?,
-                uid: row.get(1)?,
-                name: row.get(2)?,
-                color: row.get(3)?,
-                updated_at: updated_str,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Load items with tags pre-filled via batch query
-    pub fn load_filtered_with_tags(
-        &self,
-        filters: &ClipboardFilters,
-        limit: usize,
-        order_by: &str,
-    ) -> SqlResult<Vec<ClipboardItem>> {
-        let mut items = self.load_filtered(filters, limit, order_by)?;
-        self.fill_tags(&mut items)?;
-        Ok(items)
-    }
-
-    pub fn load_filtered_page_with_tags(
-        &self,
-        filters: &ClipboardFilters,
-        limit: usize,
-        offset: usize,
-        order_by: &str,
-    ) -> SqlResult<Vec<ClipboardItem>> {
-        let mut items = self.load_filtered_page(filters, limit, offset, order_by)?;
-        self.fill_tags(&mut items)?;
-        Ok(items)
-    }
-
-    pub fn load_filtered_list_with_tags(
-        &self,
-        filters: &ClipboardFilters,
-        limit: usize,
-        order_by: &str,
-    ) -> SqlResult<Vec<ClipboardItem>> {
-        let mut items = self.load_filtered_list(filters, limit, order_by)?;
-        self.fill_tags(&mut items)?;
-        Ok(items)
-    }
-
-    fn fill_tags(&self, items: &mut [ClipboardItem]) -> SqlResult<()> {
-        if !items.is_empty() {
-            let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
-            let tag_map = self.get_tags_for_items(&ids)?;
-            for item in items {
-                item.tags = tag_map.get(&item.id).cloned().unwrap_or_default();
-            }
-        }
-        Ok(())
-    }
-
-    pub fn get_by_id_with_tags(&self, id: i64) -> SqlResult<Option<ClipboardItem>> {
-        if let Some(mut item) = self.get_by_id(id)? {
-            item.tags = self.get_tags_for_item(id)?;
-            Ok(Some(item))
-        } else {
-            Ok(None)
-        }
-    }
-
     // --- ── Sync helpers ── ---
 
     /// Get all items (excluding image and file types) with tags for sync snapshot.
-    pub fn get_all_sync_items_with_tags(
-        &self,
-        include_images: bool,
-    ) -> SqlResult<Vec<ClipboardItem>> {
+    pub fn get_all_sync_items(&self, include_images: bool) -> SqlResult<Vec<ClipboardItem>> {
         let exclude = if include_images {
             "'file'"
         } else {
@@ -1069,16 +799,10 @@ impl Database {
             item_select_columns()
         );
         let mut stmt = self.conn.prepare(&query)?;
-        let mut items: Vec<ClipboardItem> = stmt
+        let items: Vec<ClipboardItem> = stmt
             .query_map([], row_to_item)?
             .collect::<SqlResult<Vec<_>>>()?;
-        if !items.is_empty() {
-            let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
-            let tag_map = self.get_tags_for_items(&ids)?;
-            for item in &mut items {
-                item.tags = tag_map.get(&item.id).cloned().unwrap_or_default();
-            }
-        }
+
         Ok(items)
     }
 
@@ -1204,16 +928,6 @@ impl Database {
                 id,
                 item.content_type,
             ],
-        )?;
-        Ok(())
-    }
-
-    /// Bump updated_at on an item (called after tag changes to mark dirty for sync).
-    pub fn touch_item(&self, item_id: i64) -> SqlResult<()> {
-        let now = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE clipboard_items SET updated_at = ?1 WHERE id = ?2",
-            rusqlite::params![now, item_id],
         )?;
         Ok(())
     }
@@ -1448,29 +1162,6 @@ impl Database {
         Ok(())
     }
 
-    /// Record a deleted tag tombstone for sync propagation.
-    pub fn record_tag_deletion(
-        &self,
-        uid: &str,
-        name: &str,
-        deleted_at: &str,
-        device_name: &str,
-    ) -> SqlResult<()> {
-        self.conn.execute(
-            "INSERT INTO deleted_tags (uid, name, deleted_at, device_name)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(uid) WHERE uid != '' DO UPDATE SET
-                 name = excluded.name,
-                 deleted_at = excluded.deleted_at,
-                 device_name = excluded.device_name
-             ON CONFLICT(name) WHERE uid = '' DO UPDATE SET
-                 deleted_at = excluded.deleted_at,
-                 device_name = excluded.device_name",
-            params![uid, name, deleted_at, device_name],
-        )?;
-        Ok(())
-    }
-
     /// Get item tombstones newer than N days for sync snapshot.
     pub fn get_deleted_items_recent(&self, days: i64) -> SqlResult<Vec<(u64, String, String)>> {
         let mut stmt = self.conn.prepare(
@@ -1478,20 +1169,6 @@ impl Database {
         )?;
         let rows = stmt.query_map(params![format!("-{days} days")], |row| {
             Ok((row.get::<_, i64>(0)? as u64, row.get(1)?, row.get(2)?))
-        })?;
-        rows.collect()
-    }
-
-    /// Get tag tombstones newer than N days for sync snapshot.
-    pub fn get_deleted_tags_recent(
-        &self,
-        days: i64,
-    ) -> SqlResult<Vec<(String, String, String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT uid, name, deleted_at, device_name FROM deleted_tags WHERE deleted_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?1)",
-        )?;
-        let rows = stmt.query_map(params![format!("-{days} days")], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
         rows.collect()
     }
@@ -1607,7 +1284,7 @@ impl Database {
         Ok(keys)
     }
 
-    /// Internal helper: delete clipboard_items and their item_tags in chunks.
+    /// Internal helper: delete clipboard_items in chunks.
     /// Uses a transaction so the delete is atomic. Caller must ensure `ids` are valid.
     fn delete_items_in_chunks(&self, ids: &[i64]) -> SqlResult<()> {
         if ids.is_empty() {
@@ -1625,10 +1302,7 @@ impl Database {
                 ),
                 rusqlite::params_from_iter(params.iter()),
             )?;
-            tx.execute(
-                &format!("DELETE FROM item_tags WHERE item_id IN ({})", ph),
-                rusqlite::params_from_iter(params.iter()),
-            )?;
+
             tx.execute(
                 &format!("DELETE FROM clipboard_items WHERE id IN ({})", ph),
                 rusqlite::params_from_iter(params.iter()),
@@ -1642,7 +1316,7 @@ impl Database {
     /// Returns the ids of deleted items. max_items == 0 means unlimited.
     ///
     /// Only rows matching `MAINTENANCE_DELETABLE_PREDICATE` are counted and
-    /// deleted; favorites, tagged items, noted items, and items with a custom
+    /// deleted; favorites and noted items, and items with a custom
     /// hotkey are kept on top of the limit.
     pub fn prune_items_over_limit(&self, max_items: u32) -> SqlResult<Vec<i64>> {
         self.prune_items_over_limit_preserving(max_items, None)
@@ -1659,7 +1333,8 @@ impl Database {
         }
         let deletable_count: i64 = self.conn.query_row(
             &format!(
-                "SELECT COUNT(*) FROM clipboard_items WHERE {MAINTENANCE_DELETABLE_PREDICATE}"
+                    "SELECT COUNT(*) FROM clipboard_items INDEXED BY idx_prunable_items \
+                     WHERE {MAINTENANCE_DELETABLE_PREDICATE}"
             ),
             [],
             |row| row.get(0),
@@ -1764,10 +1439,7 @@ impl Database {
                 &format!("DELETE FROM stale_item_observations WHERE item_id IN ({placeholders})"),
                 rusqlite::params_from_iter(chunk.iter()),
             )?;
-            tx.execute(
-                &format!("DELETE FROM item_tags WHERE item_id IN ({placeholders})"),
-                rusqlite::params_from_iter(chunk.iter()),
-            )?;
+
             tx.execute(
                 &format!("DELETE FROM clipboard_items WHERE id IN ({placeholders})"),
                 rusqlite::params_from_iter(chunk.iter()),
@@ -1784,15 +1456,12 @@ impl Database {
             "DELETE FROM deleted_items WHERE deleted_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?1)",
             params![&cutoff],
         )?;
-        let deleted_tags = self.conn.execute(
-            "DELETE FROM deleted_tags WHERE deleted_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?1)",
-            params![&cutoff],
-        )?;
+
         let unfavorited_items = self.conn.execute(
             "DELETE FROM unfavorited_items WHERE unfavorited_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?1)",
             params![&cutoff],
         )?;
-        Ok((deleted_items + deleted_tags + unfavorited_items) as u32)
+        Ok((deleted_items + unfavorited_items) as u32)
     }
 
     /// Remove stale sync markers that have been superseded by newer local data.
@@ -1842,32 +1511,6 @@ impl Database {
                     "DELETE FROM unfavorited_items WHERE content_hash = ?1",
                     params![hash as i64],
                 )?;
-            }
-        }
-
-        let tag_tombstones: Vec<(String, String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT uid, name, deleted_at FROM deleted_tags")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            rows.collect::<SqlResult<Vec<_>>>()?
-        };
-        for (uid, name, deleted_at) in tag_tombstones {
-            let tag = if uid.is_empty() {
-                self.get_tag_by_name(&name)?
-            } else {
-                self.get_tag_by_uid(&uid)?
-            };
-            if let Some(tag) = tag {
-                if rfc3339_newer_str(&tag.updated_at, &deleted_at) {
-                    removed += self.remove_tag_tombstone(&uid, &name)?;
-                }
             }
         }
 
@@ -1941,67 +1584,6 @@ impl Database {
         }
     }
 
-    /// Check if a tag has a local tombstone.
-    pub fn is_tag_tombstoned(&self, uid: &str, name: &str) -> SqlResult<bool> {
-        let count: i64 = if uid.is_empty() {
-            self.conn.query_row(
-                "SELECT COUNT(*) FROM deleted_tags WHERE uid = '' AND name = ?1",
-                params![name],
-                |row| row.get(0),
-            )?
-        } else {
-            self.conn.query_row(
-                "SELECT COUNT(*) FROM deleted_tags WHERE uid = ?1",
-                params![uid],
-                |row| row.get(0),
-            )?
-        };
-        Ok(count > 0)
-    }
-
-    /// Get the most recent deleted_at timestamp of a tag tombstone.
-    /// Used during merge to compare with remote tag's updated_at.
-    pub fn get_tag_tombstone_deleted_at(&self, uid: &str, name: &str) -> SqlResult<Option<String>> {
-        let sql = if uid.is_empty() {
-            "SELECT deleted_at FROM deleted_tags WHERE uid = '' AND name = ?1 ORDER BY deleted_at DESC LIMIT 1"
-        } else {
-            "SELECT deleted_at FROM deleted_tags WHERE uid = ?1 ORDER BY deleted_at DESC LIMIT 1"
-        };
-        let key = if uid.is_empty() { name } else { uid };
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = stmt.query(params![key])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(row.get(0)?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Check if a tag has a tombstone from a device OTHER than the given one.
-    /// Used during merge: if the tombstone is from the same device that sent
-    /// the payload, the sender recreated the tag and we should accept it.
-    pub fn is_tag_tombstoned_by_other_device(
-        &self,
-        uid: &str,
-        name: &str,
-        except_device: &str,
-    ) -> SqlResult<bool> {
-        let count: i64 = if uid.is_empty() {
-            self.conn.query_row(
-                "SELECT COUNT(*) FROM deleted_tags WHERE uid = '' AND name = ?1 AND device_name != ?2",
-                params![name, except_device],
-                |row| row.get(0),
-            )?
-        } else {
-            self.conn.query_row(
-                "SELECT COUNT(*) FROM deleted_tags WHERE uid = ?1 AND device_name != ?2",
-                params![uid, except_device],
-                |row| row.get(0),
-            )?
-        };
-        Ok(count > 0)
-    }
-
     /// Get the most recent deleted_at timestamp of an item tombstone.
     /// Used during merge to compare with remote item's updated_at.
     pub fn get_item_tombstone_deleted_at(&self, content_hash: u64) -> SqlResult<Option<String>> {
@@ -2025,19 +1607,6 @@ impl Database {
         Ok(())
     }
 
-    /// Remove a tag tombstone (tag was recreated).
-    pub fn remove_tag_tombstone(&self, uid: &str, name: &str) -> SqlResult<usize> {
-        if uid.is_empty() {
-            self.conn.execute(
-                "DELETE FROM deleted_tags WHERE uid = '' AND name = ?1",
-                params![name],
-            )
-        } else {
-            self.conn
-                .execute("DELETE FROM deleted_tags WHERE uid = ?1", params![uid])
-        }
-    }
-
     /// Delete a local item by content_hash (triggered by remote tombstone).
     pub fn delete_item_by_hash(&self, content_hash: u64) -> SqlResult<bool> {
         let tx = self.conn.unchecked_transaction()?;
@@ -2052,124 +1621,6 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(affected > 0)
-    }
-
-    /// Delete a local tag by name (triggered by remote tombstone).
-    /// Also cleans up item_tags associations and touches affected items.
-    pub fn delete_tag_by_name(&mut self, name: &str) -> SqlResult<bool> {
-        let tx = self.conn.transaction()?;
-        // --- Touch affected items ---
-        tx.execute(
-            "UPDATE clipboard_items SET updated_at = ?1
-             WHERE id IN (SELECT it.item_id FROM item_tags it
-                          INNER JOIN tags t ON t.id = it.tag_id
-                          WHERE t.name = ?2)",
-            rusqlite::params![chrono::Utc::now().to_rfc3339(), name],
-        )?;
-        // --- Delete item_tags associations ---
-        tx.execute(
-            "DELETE FROM item_tags WHERE tag_id IN (SELECT id FROM tags WHERE name = ?1)",
-            params![name],
-        )?;
-        // --- Delete the tag ---
-        let affected = tx.execute("DELETE FROM tags WHERE name = ?1", params![name])?;
-        tx.commit()?;
-        Ok(affected > 0)
-    }
-
-    /// Delete a local tag by sync uid (triggered by remote tombstone).
-    /// Also cleans up item_tags associations and touches affected items.
-    pub fn delete_tag_by_uid(&mut self, uid: &str) -> SqlResult<bool> {
-        if uid.is_empty() {
-            return Ok(false);
-        }
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "UPDATE clipboard_items SET updated_at = ?1
-             WHERE id IN (SELECT it.item_id FROM item_tags it
-                          INNER JOIN tags t ON t.id = it.tag_id
-                          WHERE t.uid = ?2)",
-            rusqlite::params![chrono::Utc::now().to_rfc3339(), uid],
-        )?;
-        tx.execute(
-            "DELETE FROM item_tags WHERE tag_id IN (SELECT id FROM tags WHERE uid = ?1)",
-            params![uid],
-        )?;
-        let affected = tx.execute("DELETE FROM tags WHERE uid = ?1", params![uid])?;
-        tx.commit()?;
-        Ok(affected > 0)
-    }
-
-    /// Update tag with explicit timestamp (for sync merge).
-    pub fn update_tag_with_timestamp(
-        &self,
-        id: i64,
-        name: &str,
-        color: &str,
-        updated_at: &str,
-    ) -> SqlResult<()> {
-        self.conn.execute(
-            "UPDATE tags SET name = ?1, color = ?2, updated_at = ?3 WHERE id = ?4",
-            params![name, color, updated_at, id],
-        )?;
-        Ok(())
-    }
-
-    /// Update tag uid and fields with explicit timestamp (for name fallback during sync merge).
-    pub fn update_tag_uid_with_timestamp(
-        &self,
-        id: i64,
-        uid: &str,
-        name: &str,
-        color: &str,
-        updated_at: &str,
-    ) -> SqlResult<()> {
-        self.conn.execute(
-            "UPDATE tags SET uid = ?1, name = ?2, color = ?3, updated_at = ?4 WHERE id = ?5",
-            params![uid, name, color, updated_at, id],
-        )?;
-        Ok(())
-    }
-
-    /// Create tag with explicit timestamp (for sync merge).
-    /// Caller must ensure the tag does not already exist.
-    pub fn create_tag_with_timestamp(
-        &self,
-        name: &str,
-        color: &str,
-        updated_at: &str,
-    ) -> SqlResult<i64> {
-        let uid = legacy_tag_uid(name);
-        // --- Clear any existing tombstone — a remote device recreated this tag. ---
-        let _ = self
-            .conn
-            .execute("DELETE FROM deleted_tags WHERE name = ?1", params![name]);
-        self.conn.execute(
-            "INSERT INTO tags (uid, name, color, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params![uid, name, color, updated_at],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    /// Create tag with explicit sync uid and timestamp (for sync merge).
-    pub fn create_tag_with_uid_and_timestamp(
-        &self,
-        uid: &str,
-        name: &str,
-        color: &str,
-        updated_at: &str,
-    ) -> SqlResult<i64> {
-        let uid = if uid.is_empty() {
-            legacy_tag_uid(name)
-        } else {
-            uid.to_string()
-        };
-        let _ = self.remove_tag_tombstone(&uid, name);
-        self.conn.execute(
-            "INSERT INTO tags (uid, name, color, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params![uid, name, color, updated_at],
-        )?;
-        Ok(self.conn.last_insert_rowid())
     }
 
     /// Merge data from an external database into this one.
@@ -2254,54 +1705,13 @@ impl Database {
             params![],
         )?;
 
-        // ── 3. Tags: insert sync uids that don't exist locally ──
-        let tags_added = self.conn.execute(
-            "INSERT INTO main.tags (uid, name, color, updated_at)
-             SELECT uid, name, color, updated_at FROM source.tags
-             WHERE uid NOT IN (SELECT uid FROM main.tags)
-               AND name NOT IN (SELECT name FROM main.tags)",
-            params![],
-        )?;
-
-        // ── 4. Tags: update existing rows when source has a newer updated_at ──
-        let tags_updated = self.conn.execute(
-            "UPDATE main.tags
-             SET name       = (SELECT s.name       FROM source.tags s WHERE s.uid = main.tags.uid),
-                 color      = (SELECT s.color      FROM source.tags s WHERE s.uid = main.tags.uid),
-                 updated_at = (SELECT s.updated_at FROM source.tags s WHERE s.uid = main.tags.uid)
-             WHERE EXISTS (
-                 SELECT 1 FROM source.tags s
-                 WHERE s.uid = main.tags.uid
-                   AND s.updated_at > main.tags.updated_at
-              )",
-            params![],
-        )?;
-
-        // ── 5. Item-tag associations: resolve IDs across databases ──
-        // source.item_tags → source.items (by id → content_hash) → main.items (by content_hash → id)
-        // source.item_tags → source.tags  (by id → uid)          → main.tags  (by uid → id)
-        self.conn.execute(
-            "INSERT OR IGNORE INTO main.item_tags (tag_id, item_id, used_at)
-             SELECT mt.id, mi.id, sit.used_at
-             FROM source.item_tags sit
-             JOIN source.tags            st  ON st.id  = sit.tag_id
-             JOIN source.clipboard_items sci ON sci.id = sit.item_id
-             JOIN main.clipboard_items   mi  ON mi.content_hash = sci.content_hash
-             JOIN main.tags              mt  ON mt.uid          = st.uid",
-            params![],
-        )?;
-
         // ── 6. Tombstones: INSERT OR IGNORE (UNIQUE indexes prevent duplicates) ──
         self.conn.execute(
             "INSERT OR IGNORE INTO main.deleted_items (content_hash, deleted_at, device_name)
              SELECT content_hash, deleted_at, device_name FROM source.deleted_items",
             params![],
         )?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO main.deleted_tags (uid, name, deleted_at, device_name)
-             SELECT uid, name, deleted_at, device_name FROM source.deleted_tags",
-            params![],
-        )?;
+
         self.conn.execute(
             "INSERT OR IGNORE INTO main.unfavorited_items (content_hash, unfavorited_at, device_name)
              SELECT content_hash, unfavorited_at, device_name FROM source.unfavorited_items",
@@ -2311,8 +1721,6 @@ impl Database {
         Ok(MergeStats {
             items_added,
             items_updated,
-            tags_added,
-            tags_updated,
         })
     }
 
@@ -2321,7 +1729,7 @@ impl Database {
     /// items, together with their current observation state.
     ///
     /// The shared maintenance predicate keeps every user-curated row out, so
-    /// favorites, tagged, noted and custom-hotkey items are never candidates.
+    /// favorites, noted and custom-hotkey items are never candidates.
     ///
     /// Rows whose `updated_at` cannot be parsed are counted and skipped
     /// instead of failing the whole batch, so one corrupt row cannot disable
@@ -2530,12 +1938,12 @@ impl Database {
                     );
                 }
 
-                // Delete observation, item_tags and the item itself.
+                // Delete observation and the item itself.
                 tx.execute(
                     "DELETE FROM stale_item_observations WHERE item_id = ?1",
                     params![item.id],
                 )?;
-                tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item.id])?;
+
                 tx.execute(
                     "DELETE FROM clipboard_items WHERE id = ?1",
                     params![item.id],
@@ -2568,7 +1976,6 @@ impl Database {
         &self,
         device_name: &str,
         include_favorites: bool,
-        include_tagged: bool,
         include_noted: bool,
     ) -> SqlResult<ClearClipboardResult> {
         let now = chrono::Utc::now().to_rfc3339();
@@ -2593,20 +2000,17 @@ impl Database {
         }
 
         let rows: Vec<ItemRow> = stmt
-            .query_map(
-                params![include_favorites, include_tagged, include_noted],
-                |row| {
-                    let is_fav: i32 = row.get(3)?;
-                    Ok(ItemRow {
-                        id: row.get(0)?,
-                        content_hash: row.get(1)?,
-                        content_type: row.get(2)?,
-                        is_favorite: is_fav != 0,
-                        custom_hotkey: row.get(4).unwrap_or_default(),
-                        file_data: row.get(5).unwrap_or_default(),
-                    })
-                },
-            )?
+            .query_map(params![include_favorites, include_noted], |row| {
+                let is_fav: i32 = row.get(3)?;
+                Ok(ItemRow {
+                    id: row.get(0)?,
+                    content_hash: row.get(1)?,
+                    content_type: row.get(2)?,
+                    is_favorite: is_fav != 0,
+                    custom_hotkey: row.get(4).unwrap_or_default(),
+                    file_data: row.get(5).unwrap_or_default(),
+                })
+            })?
             .collect::<SqlResult<Vec<_>>>()?;
         drop(stmt);
 
@@ -2656,24 +2060,9 @@ impl Database {
             deleted_items += 1;
         }
 
-        // Delete all item_tags and stale observations for these items.
+        // Delete stale observations for these items.
         let item_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-        for chunk in item_ids.chunks(100) {
-            let placeholders: Vec<String> = chunk
-                .iter()
-                .enumerate()
-                .map(|(i, _)| format!("?{}", i + 1))
-                .collect();
-            let sql = format!(
-                "DELETE FROM item_tags WHERE item_id IN ({})",
-                placeholders.join(",")
-            );
-            let params_refs: Vec<&dyn rusqlite::types::ToSql> = chunk
-                .iter()
-                .map(|id| id as &dyn rusqlite::types::ToSql)
-                .collect();
-            tx.execute(&sql, params_refs.as_slice())?;
-        }
+
         for chunk in item_ids.chunks(100) {
             let placeholders: Vec<String> = chunk
                 .iter()
@@ -2793,7 +2182,7 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> SqlResult<ClipboardItem> {
         source_app_name,
         source_app_icon,
         size,
-        tags: Vec::new(), // filled later via batch query
+        transfer_badges: Vec::new(), // filled later via batch query
         meta_type,
         custom_hotkey: row.get(17).unwrap_or_default(),
         custom_hotkey_format: row.get(18).unwrap_or_default(),
@@ -2804,6 +2193,35 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> SqlResult<ClipboardItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analysis_connection_does_not_create_files_or_repeat_startup_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.db");
+        assert!(Database::open_worker(path.to_str().unwrap()).is_err());
+        assert!(!path.exists());
+        let db = Database::open(path.to_str().unwrap()).unwrap();
+        let item = ClipboardItem::new_text(0, "worker test", ContentType::PlainText, None, None);
+        db.upsert(&item).unwrap();
+        let large_icon = "x".repeat(SOURCE_APP_ICON_INLINE_LIMIT + 1);
+        db.conn.execute("UPDATE clipboard_items SET source_app_icon = ?1", [&large_icon]).unwrap();
+        let worker = Database::open_worker(path.to_str().unwrap()).unwrap();
+        assert_eq!(worker.conn.total_changes(), 0);
+        assert_eq!(worker.conn.query_row("SELECT length(source_app_icon) FROM clipboard_items", [], |row| row.get::<_, usize>(0)).unwrap(), large_icon.len());
+        assert_eq!(worker.get_by_hash(item.content_hash).unwrap().unwrap().full_text, "worker test");
+    }
+
+    #[test]
+    fn item_limit_count_uses_a_small_covering_index_instead_of_history_rows() {
+        let db = Database::open(":memory:").unwrap();
+        let plan: Vec<String> = db.conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM clipboard_items INDEXED BY idx_prunable_items
+             WHERE meta_type != 'transfer' AND is_favorite = 0
+               AND custom_hotkey = '' AND note = ''",
+        ).unwrap().query_map([], |row| row.get(3)).unwrap()
+            .collect::<SqlResult<_>>().unwrap();
+        assert!(plan.iter().any(|line| line.contains("idx_prunable_items") && line.contains("COVERING")), "{plan:?}");
+    }
 
     #[test]
     fn source_choices_reuse_cached_metadata_until_database_changes() {
@@ -2903,26 +2321,6 @@ mod tests {
         db.checkpoint_for_migration().unwrap();
     }
 
-    fn insert_tag(db: &Database, name: &str, color: &str, updated: &str) -> i64 {
-        let uid = legacy_tag_uid(name);
-        db.conn
-            .execute(
-                "INSERT INTO tags (uid, name, color, updated_at) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![uid, name, color, updated],
-            )
-            .unwrap();
-        db.conn.last_insert_rowid()
-    }
-
-    fn tag_item(db: &Database, item_id: i64, tag_id: i64) {
-        db.conn
-            .execute(
-                "INSERT INTO item_tags (tag_id, item_id, used_at) VALUES (?1, ?2, datetime('now'))",
-                rusqlite::params![tag_id, item_id],
-            )
-            .unwrap();
-    }
-
     fn count_items(db: &Database) -> usize {
         db.conn
             .query_row("SELECT COUNT(*) FROM clipboard_items", [], |r| {
@@ -2949,34 +2347,6 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .collect()
-    }
-
-    fn count_tags(db: &Database) -> usize {
-        db.conn
-            .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get::<_, usize>(0))
-            .unwrap()
-    }
-
-    #[test]
-    fn record_tag_deletion_upserts_by_uid() {
-        let (_path, db) = temp_db("tag-tombstone-upsert");
-        db.record_tag_deletion("tag-1", "old", "2026-01-01T00:00:00Z", "a")
-            .unwrap();
-        db.record_tag_deletion("tag-1", "new", "2026-01-02T00:00:00Z", "b")
-            .unwrap();
-
-        let row: (String, String, String, String) = db
-            .conn
-            .query_row(
-                "SELECT uid, name, deleted_at, device_name FROM deleted_tags",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(row.0, "tag-1");
-        assert_eq!(row.1, "new");
-        assert_eq!(row.2, "2026-01-02T00:00:00Z");
-        assert_eq!(row.3, "b");
     }
 
     // ── merge_from tests ──
@@ -3130,82 +2500,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_adds_new_tags() {
-        let (src_path, src) = temp_db("src");
-        let (_tgt_path, tgt) = temp_db("tgt");
-
-        insert_tag(&src, "rust", "#FF0000", "2025-01-01T00:00:00Z");
-        insert_tag(&tgt, "golang", "#00FF00", "2025-01-01T00:00:00Z");
-
-        let stats = tgt.merge_from(&src_path).unwrap();
-        assert_eq!(stats.tags_added, 1);
-        assert_eq!(stats.tags_updated, 0);
-        assert_eq!(count_tags(&tgt), 2);
-    }
-
-    #[test]
-    fn merge_updates_tag_when_source_newer() {
-        let (src_path, src) = temp_db("src");
-        let (_tgt_path, tgt) = temp_db("tgt");
-
-        insert_tag(&src, "rust", "#FF0000", "2025-06-01T00:00:00Z");
-        insert_tag(&tgt, "rust", "#0000FF", "2024-01-01T00:00:00Z");
-
-        let stats = tgt.merge_from(&src_path).unwrap();
-        assert_eq!(stats.tags_added, 0);
-        assert_eq!(stats.tags_updated, 1);
-
-        let color: String = tgt
-            .conn
-            .query_row("SELECT color FROM tags WHERE name = 'rust'", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(color, "#FF0000");
-    }
-
-    #[test]
-    fn merge_resolves_tag_associations_across_ids() {
-        let (src_path, src) = temp_db("src");
-        let (_tgt_path, tgt) = temp_db("tgt");
-
-        // Source: item hash=100 tagged "rust"
-        insert_item(&src, 100, "hello", "2025-01-01T00:00:00Z");
-        let src_tag = insert_tag(&src, "rust", "#FF0000", "2025-01-01T00:00:00Z");
-        let src_item_id: i64 = src
-            .conn
-            .query_row(
-                "SELECT id FROM clipboard_items WHERE content_hash = 100",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        tag_item(&src, src_item_id, src_tag);
-
-        // Target: item hash=100 already exists (will be updated by source),
-        // tag "rust" NOT yet in target.
-        insert_item(&tgt, 100, "hello-old", "2024-06-01T00:00:00Z");
-
-        let stats = tgt.merge_from(&src_path).unwrap();
-        assert!(stats.items_updated >= 1);
-        assert!(stats.tags_added >= 1);
-
-        // Verify tag association was carried over.
-        let tag_count: usize = tgt
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM item_tags it
-                 JOIN tags t ON t.id = it.tag_id
-                 JOIN clipboard_items ci ON ci.id = it.item_id
-                 WHERE t.name = 'rust' AND ci.content_hash = 100",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tag_count, 1);
-    }
-
-    #[test]
     fn merge_tombstones_are_inserted() {
         let (src_path, src) = temp_db("src");
         let (_tgt_path, tgt) = temp_db("tgt");
@@ -3227,29 +2521,6 @@ mod tests {
         assert_eq!(tombstones, 1);
         // Stats don't track tombstones separately.
         assert_eq!(stats.items_added + stats.items_updated, 0);
-    }
-
-    #[test]
-    fn merge_idempotent() {
-        let (src_path, src) = temp_db("src");
-        let (_tgt_path, tgt) = temp_db("tgt");
-
-        insert_item(&src, 100, "hello", "2025-01-01T00:00:00Z");
-        insert_tag(&src, "rust", "#FF0000", "2025-01-01T00:00:00Z");
-
-        // First merge.
-        let stats1 = tgt.merge_from(&src_path).unwrap();
-        assert_eq!(stats1.items_added, 1);
-        assert_eq!(stats1.tags_added, 1);
-
-        // Second merge — nothing new to add.
-        let stats2 = tgt.merge_from(&src_path).unwrap();
-        assert_eq!(stats2.items_added, 0);
-        assert_eq!(stats2.items_updated, 0);
-        assert_eq!(stats2.tags_added, 0);
-        assert_eq!(stats2.tags_updated, 0);
-        assert_eq!(count_items(&tgt), 1);
-        assert_eq!(count_tags(&tgt), 1);
     }
 
     #[test]
@@ -3377,39 +2648,6 @@ mod tests {
         let removed = db.prune_items_over_limit(2).unwrap();
         assert!(removed.is_empty());
         assert_eq!(count_items(&db), 2);
-    }
-
-    #[test]
-    fn prune_limit_keeps_curated_items() {
-        let (_path, db) = temp_db("prune-max-protected");
-        insert_item(&db, 1, "tagged", "2025-01-01T00:00:00Z");
-        insert_item(&db, 2, "hotkey", "2025-01-02T00:00:00Z");
-        insert_item(&db, 3, "noted", "2025-01-03T00:00:00Z");
-        insert_item(&db, 4, "plain_old", "2025-01-04T00:00:00Z");
-        insert_item(&db, 5, "plain_new", "2025-01-05T00:00:00Z");
-        let tag_id = insert_tag(&db, "keep-me", "#FF0000", "2025-01-01T00:00:00Z");
-        let plain_old_id = item_id(&db, 4);
-        tag_item(&db, item_id(&db, 1), tag_id);
-        db.set_item_hotkey(item_id(&db, 2), "Ctrl+Alt+1", "")
-            .unwrap();
-        db.update_note(item_id(&db, 3), "keep this").unwrap();
-
-        // Curated rows are kept on top of the limit, so the two disposable
-        // rows are not pruned at all by a limit of 2.
-        assert!(db.prune_items_over_limit(2).unwrap().is_empty());
-        assert_eq!(count_items(&db), 5);
-
-        let removed = db.prune_items_over_limit(1).unwrap();
-        assert_eq!(removed, vec![plain_old_id]);
-        assert_eq!(
-            remaining_texts(&db),
-            vec![
-                "tagged".to_string(),
-                "hotkey".to_string(),
-                "noted".to_string(),
-                "plain_new".to_string()
-            ]
-        );
     }
 
     // ── prune_expired_items ─────────────────────────────────────────────
@@ -3572,21 +2810,6 @@ mod tests {
     }
 
     #[test]
-    fn prune_expired_keeps_tagged_items() {
-        let (_path, db) = temp_db("prune-exp-tagged");
-        insert_item(&db, 1, "tagged_old", "2020-01-01T00:00:00Z");
-        insert_item(&db, 2, "plain_old", "2020-01-01T00:00:00Z");
-        let tag_id = insert_tag(&db, "keep-me", "#FF0000", "2020-01-01T00:00:00Z");
-        tag_item(&db, item_id(&db, 1), tag_id);
-
-        let removed = db.prune_expired_items(30).unwrap();
-
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].content_hash, 2);
-        assert_eq!(remaining_texts(&db), vec!["tagged_old".to_string()]);
-    }
-
-    #[test]
     fn prune_expired_keeps_noted_items() {
         let (_path, db) = temp_db("prune-exp-noted");
         insert_item(&db, 1, "noted_old", "2020-01-01T00:00:00Z");
@@ -3606,25 +2829,6 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].content_hash, 2);
         assert_eq!(remaining_texts(&db), vec!["noted_old".to_string()]);
-    }
-
-    #[test]
-    fn untagging_releases_an_item_to_the_item_limit() {
-        let (_path, db) = temp_db("prune-max-untagged");
-        insert_item(&db, 1, "was_tagged", "2025-01-01T00:00:00Z");
-        insert_item(&db, 2, "plain", "2025-01-02T00:00:00Z");
-        let tag_id = insert_tag(&db, "temporary", "#FF0000", "2025-01-01T00:00:00Z");
-        let tagged_id = item_id(&db, 1);
-        tag_item(&db, tagged_id, tag_id);
-
-        // The tagged row is kept on top of the limit.
-        assert!(db.prune_items_over_limit(1).unwrap().is_empty());
-
-        db.clear_item_tags(tagged_id).unwrap();
-        let removed = db.prune_items_over_limit(1).unwrap();
-
-        assert_eq!(removed, vec![tagged_id]);
-        assert_eq!(remaining_texts(&db), vec!["plain".to_string()]);
     }
 
     #[test]
@@ -3726,90 +2930,6 @@ mod tests {
             5,
             "a commit from another connection must invalidate the cache"
         );
-    }
-
-    #[test]
-    fn clear_clipboard_history_is_atomic_and_preserves_transfer_rows_and_tags() {
-        let (path, db) = temp_db("clear-history");
-        let missing_file = path.parent().unwrap().join("missing-file.txt");
-        let file_data = FileData {
-            files: vec![crate::core::types::FileInfo {
-                name: "missing-file.txt".into(),
-                path: missing_file.to_string_lossy().into_owned(),
-                is_dir: false,
-            }],
-            transfer: false,
-            remote_hash: String::new(),
-        }
-        .to_json();
-
-        db.conn
-            .execute(
-                "INSERT INTO clipboard_items \
-                 (content_type, full_text, content_hash, created_at, updated_at, \
-                  is_favorite, custom_hotkey, file_data, meta_type) VALUES \
-                 ('plain_text', 'text', 101, ?1, ?1, 0, 'Ctrl+Alt+1', '', ''), \
-                 ('image', 'image', 102, ?1, ?1, 1, '', '', ''), \
-                 ('file', 'missing-file.txt', 103, ?1, ?1, 0, '', ?2, ''), \
-                 ('file', 'transfer', 104, ?1, ?1, 0, '', '', 'transfer')",
-                params!["2026-07-28T00:00:00Z", file_data],
-            )
-            .unwrap();
-        let tag_id = insert_tag(&db, "keep-tag", "#FF0000", "2026-07-28T00:00:00Z");
-        let text_id: i64 = db
-            .conn
-            .query_row(
-                "SELECT id FROM clipboard_items WHERE content_hash = 101",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        tag_item(&db, text_id, tag_id);
-        db.conn
-            .execute(
-                "INSERT INTO deleted_items (content_hash, deleted_at, device_name) \
-                 VALUES (101, '2025-01-01T00:00:00Z', 'old-device')",
-                [],
-            )
-            .unwrap();
-
-        let stats = db.load_titlebar_stats().unwrap();
-        assert_eq!(stats.clearable_history_count, 3);
-        assert!(stats.has_hotkey_items);
-        assert!(stats.has_favorite_items);
-        let result = db
-            .clear_clipboard_history("test-device", true, true, true)
-            .unwrap();
-
-        assert_eq!(result.deleted_items, 3);
-        assert_eq!(result.deleted_favorites, 1);
-        assert_eq!(result.deleted_hotkey_item_ids, vec![text_id]);
-        assert_eq!(
-            result.deleted_file_paths,
-            vec![missing_file.to_string_lossy().into_owned()]
-        );
-        assert_eq!(result.tombstones_written, 2);
-        assert_eq!(count_items(&db), 1);
-        assert_eq!(count_tags(&db), 1);
-        let associations: u32 = db
-            .conn
-            .query_row("SELECT COUNT(*) FROM item_tags", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(associations, 0);
-        let tombstones: u32 = db
-            .conn
-            .query_row("SELECT COUNT(*) FROM deleted_items", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(tombstones, 2);
-        let tombstone_device: String = db
-            .conn
-            .query_row(
-                "SELECT device_name FROM deleted_items WHERE content_hash = 101",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(tombstone_device, "test-device");
     }
 
     #[test]
@@ -3933,94 +3053,13 @@ mod tests {
             .unwrap();
 
         let result = db
-            .clear_clipboard_history("test-device", false, false, false)
+            .clear_clipboard_history("test-device", false, false)
             .unwrap();
 
         assert_eq!(result.deleted_items, 1);
         assert_eq!(result.deleted_favorites, 0);
         assert!(db.get_by_hash(401).unwrap().is_none());
         assert!(db.get_by_hash(402).unwrap().is_some());
-    }
-
-    #[test]
-    fn clear_clipboard_history_preserves_tagged_items_by_default() {
-        let (_path, db) = temp_db("clear-preserve-tagged");
-        db.conn
-            .execute(
-                "INSERT INTO clipboard_items \
-                 (content_type, full_text, content_hash, created_at, updated_at, is_favorite) \
-                 VALUES ('plain_text', 'plain', 501, ?1, ?1, 0), \
-                        ('plain_text', 'tagged', 502, ?1, ?1, 0), \
-                        ('plain_text', 'favorite', 503, ?1, ?1, 1)",
-                params!["2026-07-28T00:00:00Z"],
-            )
-            .unwrap();
-        let tag_id = insert_tag(&db, "protected", "#FF0000", "2026-07-28T00:00:00Z");
-        let tagged_id: i64 = db
-            .conn
-            .query_row(
-                "SELECT id FROM clipboard_items WHERE content_hash = 502",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let favorite_id: i64 = db
-            .conn
-            .query_row(
-                "SELECT id FROM clipboard_items WHERE content_hash = 503",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        tag_item(&db, tagged_id, tag_id);
-        tag_item(&db, favorite_id, tag_id);
-
-        let result = db
-            .clear_clipboard_history("test-device", false, false, false)
-            .unwrap();
-
-        assert_eq!(result.deleted_items, 1);
-        assert_eq!(result.deleted_favorites, 0);
-        assert!(db.get_by_hash(501).unwrap().is_none());
-        assert!(db.get_by_hash(502).unwrap().is_some());
-        assert!(db.get_by_hash(503).unwrap().is_some());
-    }
-
-    #[test]
-    fn clear_clipboard_history_include_tagged_deletes_tagged_items() {
-        let (_path, db) = temp_db("clear-include-tagged");
-        db.conn
-            .execute(
-                "INSERT INTO clipboard_items \
-                 (content_type, full_text, content_hash, created_at, updated_at, is_favorite) \
-                 VALUES ('plain_text', 'plain', 601, ?1, ?1, 0), \
-                        ('plain_text', 'tagged', 602, ?1, ?1, 0), \
-                        ('plain_text', 'favorite', 603, ?1, ?1, 1)",
-                params!["2026-07-28T00:00:00Z"],
-            )
-            .unwrap();
-        let tag_id = insert_tag(&db, "included", "#FF0000", "2026-07-28T00:00:00Z");
-        let tagged_id: i64 = db
-            .conn
-            .query_row(
-                "SELECT id FROM clipboard_items WHERE content_hash = 602",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        tag_item(&db, tagged_id, tag_id);
-
-        // Include tagged items but not favorites: tagged non-favorite is
-        // deleted while the untagged favorite stays.
-        let result = db
-            .clear_clipboard_history("test-device", false, true, false)
-            .unwrap();
-
-        assert_eq!(result.deleted_items, 2);
-        assert_eq!(result.deleted_favorites, 0);
-        assert!(db.get_by_hash(601).unwrap().is_none());
-        assert!(db.get_by_hash(602).unwrap().is_none());
-        assert!(db.get_by_hash(603).unwrap().is_some());
     }
 
     #[test]
@@ -4037,7 +3076,7 @@ mod tests {
             .unwrap();
 
         let result = db
-            .clear_clipboard_history("test-device", false, false, false)
+            .clear_clipboard_history("test-device", false, false)
             .unwrap();
 
         assert_eq!(result.deleted_items, 1);
@@ -4062,7 +3101,7 @@ mod tests {
         // Noted items are included, but the favorite among them stays because
         // favorites were not included.
         let result = db
-            .clear_clipboard_history("test-device", false, false, true)
+            .clear_clipboard_history("test-device", false, true)
             .unwrap();
 
         assert_eq!(result.deleted_items, 2);
@@ -4070,158 +3109,6 @@ mod tests {
         assert!(db.get_by_hash(901).unwrap().is_none());
         assert!(db.get_by_hash(902).unwrap().is_some());
         assert!(db.get_by_hash(903).unwrap().is_none());
-    }
-
-    #[test]
-    fn count_clearable_history_matches_the_deleted_set() {
-        let (_path, db) = temp_db("count-clearable");
-        db.conn
-            .execute(
-                "INSERT INTO clipboard_items \
-                 (content_type, full_text, content_hash, created_at, updated_at, is_favorite, note) \
-                 VALUES ('plain_text', 'plain', 1001, ?1, ?1, 0, ''), \
-                        ('plain_text', 'noted', 1002, ?1, ?1, 0, 'note'), \
-                        ('plain_text', 'tagged', 1003, ?1, ?1, 0, ''), \
-                        ('plain_text', 'favorite', 1004, ?1, ?1, 1, ''), \
-                        ('file', 'transfer backing', 1005, ?1, ?1, 0, '')",
-                params!["2026-07-28T00:00:00Z"],
-            )
-            .unwrap();
-        let tag_id = insert_tag(&db, "counted", "#FF0000", "2026-07-28T00:00:00Z");
-        tag_item(&db, item_id(&db, 1003), tag_id);
-        db.conn
-            .execute(
-                "UPDATE clipboard_items SET meta_type = 'transfer' WHERE content_hash = 1005",
-                [],
-            )
-            .unwrap();
-
-        let counts = |favorites, tagged, noted| {
-            db.count_clearable_history(favorites, tagged, noted)
-                .unwrap()
-        };
-
-        // Only the unmarked non-transfer row is deletable by default.
-        assert_eq!(counts(false, false, false), 1);
-        assert_eq!(counts(false, false, true), 2);
-        assert_eq!(counts(false, true, false), 2);
-        assert_eq!(counts(true, false, false), 2);
-        assert_eq!(counts(false, true, true), 3);
-        assert_eq!(counts(true, true, false), 3);
-        assert_eq!(counts(true, true, true), 4);
-    }
-
-    #[test]
-    fn clear_clipboard_history_include_favorites_does_not_override_tag_protection() {
-        let (_path, db) = temp_db("clear-fav-does-not-remove-tagged");
-        db.conn
-            .execute(
-                "INSERT INTO clipboard_items \
-                 (content_type, full_text, content_hash, created_at, updated_at, is_favorite) \
-                 VALUES ('plain_text', 'normal', 701, ?1, ?1, 0), \
-                        ('plain_text', 'tagged-favorite', 702, ?1, ?1, 1), \
-                        ('plain_text', 'favorite', 703, ?1, ?1, 1)",
-                params!["2026-07-28T00:00:00Z"],
-            )
-            .unwrap();
-        let tag_id = insert_tag(&db, "fav-tag", "#FF0000", "2026-07-28T00:00:00Z");
-        let tagged_favorite_id: i64 = db
-            .conn
-            .query_row(
-                "SELECT id FROM clipboard_items WHERE content_hash = 702",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        tag_item(&db, tagged_favorite_id, tag_id);
-
-        // Favorites may be included while tagged items remain protected.
-        // A favorite that is also tagged therefore must stay.
-        let result = db
-            .clear_clipboard_history("test-device", true, false, false)
-            .unwrap();
-
-        assert_eq!(result.deleted_items, 2);
-        assert_eq!(result.deleted_favorites, 1);
-        assert!(db.get_by_hash(701).unwrap().is_none());
-        assert!(db.get_by_hash(702).unwrap().is_some());
-        assert!(db.get_by_hash(703).unwrap().is_none());
-    }
-
-    #[test]
-    fn update_sync_item_image_marks_sync_pending_and_keeps_source_metadata() {
-        let (_path, db) = temp_db("sync-item-pending");
-        let images_dir = crate::core::paths::images_dir();
-        let local_path = images_dir.join(format!(
-            "local-captured-{}-{}.png",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        db.conn
-            .execute(
-                "INSERT INTO clipboard_items \
-                 (content_type, full_text, content_hash, created_at, updated_at, image_path, \
-                  source_app_name, source_app_icon, existence_observed_at) \
-                 VALUES ('image', '', 601, ?1, ?1, ?2, 'Local App', 'icon', ?3)",
-                params![
-                    "2026-07-28T00:00:00Z",
-                    local_path.to_string_lossy(),
-                    "2026-07-28T00:00:00Z"
-                ],
-            )
-            .unwrap();
-
-        // A newer remote version points at a sync blob that may not be
-        // downloaded yet (e.g. failed download).
-        let remote = crate::core::sync::SyncItem {
-            content_type: "image".to_string(),
-            full_text: String::new(),
-            content_hash: 601,
-            created_at: "2026-07-28T00:00:00Z".to_string(),
-            updated_at: "2026-07-28T01:00:00Z".to_string(),
-            rich_data: String::new(),
-            is_favorite: false,
-            note: String::new(),
-            size: 0,
-            tags: Vec::new(),
-            meta_type: String::new(),
-            image_width: 100,
-            image_height: 100,
-            image_blob: "0000000000000259.jpg".to_string(),
-        };
-        let id = db.get_by_hash(601).unwrap().unwrap().id;
-        db.update_sync_item(id, &remote).unwrap();
-
-        // Local display metadata is preserved; the sync-pending flag marks
-        // the item as sync-owned so the classifier protects it while the
-        // blob is missing.
-        let item = db.get_by_hash(601).unwrap().unwrap();
-        assert_eq!(item.source_app_name, "Local App");
-        assert_eq!(item.source_app_icon, "icon");
-        assert!(item.image_path.ends_with("0000000000000259.jpg"));
-
-        let candidates = db.find_stale_item_candidates().unwrap().0;
-        assert_eq!(candidates.len(), 1);
-        assert!(candidates[0].sync_pending);
-        assert_eq!(
-            crate::core::cache_cleanup::classify_item_status(&candidates[0]),
-            crate::core::cache_cleanup::ItemStatus::Protected {
-                reason: crate::core::types::PathStatusReason::PendingSync
-            }
-        );
-
-        // Blob download completes → path recorded and pending cleared.
-        let blob = images_dir.join("0000000000000259.jpg");
-        std::fs::write(&blob, b"jpg").unwrap();
-        db.set_item_image_path(601, &blob.to_string_lossy())
-            .unwrap();
-        let candidates = db.find_stale_item_candidates().unwrap().0;
-        assert!(!candidates[0].sync_pending);
-        assert_eq!(
-            crate::core::cache_cleanup::classify_item_status(&candidates[0]),
-            crate::core::cache_cleanup::ItemStatus::Present
-        );
-        std::fs::remove_file(&blob).unwrap();
     }
 
     #[test]
@@ -4458,142 +3345,6 @@ mod tests {
         assert_eq!(stats.stale_items, 1);
         assert!(db.get_by_hash(301).unwrap().is_none());
         assert!(db.get_by_hash(302).unwrap().is_some());
-    }
-
-    #[test]
-    fn stale_cleanup_protects_curated_items_like_retention_does() {
-        let (_path, db) = temp_db("stale-curated");
-        let images_dir = crate::core::paths::images_dir();
-        let missing = |kind: &str, hash: u64| {
-            images_dir.join(format!(
-                "missing-{kind}-{hash}-{}-{}.png",
-                std::process::id(),
-                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-            ))
-        };
-
-        // One row per curation kind, each pointing at a missing managed image
-        // that the shared classifier reports as DefinitelyMissing.
-        for (kind, hash) in [
-            ("plain", 801u64),
-            ("favorite", 802),
-            ("tagged", 803),
-            ("noted", 804),
-            ("hotkey", 805),
-        ] {
-            let image_path = missing(kind, hash).to_string_lossy().into_owned();
-            db.conn
-                .execute(
-                    "INSERT INTO clipboard_items \
-                     (content_type, full_text, content_hash, created_at, updated_at, image_path, \
-                      source_app_name) \
-                     VALUES ('image', '', ?1, ?2, ?2, ?3, 'Local App')",
-                    params![hash as i64, "2026-07-28T00:00:00Z", image_path],
-                )
-                .unwrap();
-        }
-        let tag_id = insert_tag(&db, "curated", "#FF0000", "2026-07-28T00:00:00Z");
-        tag_item(&db, item_id(&db, 803), tag_id);
-        db.conn
-            .execute(
-                "UPDATE clipboard_items SET is_favorite = 1 WHERE content_hash = 802",
-                [],
-            )
-            .unwrap();
-        db.conn
-            .execute(
-                "UPDATE clipboard_items SET note = 'keep' WHERE content_hash = 804",
-                [],
-            )
-            .unwrap();
-        db.conn
-            .execute(
-                "UPDATE clipboard_items SET custom_hotkey = 'Ctrl+Alt+1' WHERE content_hash = 805",
-                [],
-            )
-            .unwrap();
-
-        // Only the plain row is a candidate: curation is what makes an item
-        // permanent, for the item limit, the retention window and stale
-        // cleanup alike.
-        let (candidates, skipped) = db.find_stale_item_candidates().unwrap();
-        assert_eq!(skipped, 0);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].content_hash, 801);
-
-        let t0 = "2026-07-28T00:00:00Z"
-            .parse::<chrono::DateTime<chrono::Utc>>()
-            .unwrap();
-        let mut stats = crate::core::cache_cleanup::CleanupStats::default();
-        crate::core::cache_cleanup::run_stale_scan(&db, t0, None, &mut stats);
-        assert_eq!(stats.stale_scanned, 1);
-        assert_eq!(stats.stale_items, 1);
-        assert!(db.get_by_hash(801).unwrap().is_none());
-        for hash in [802u64, 803, 804, 805] {
-            assert!(
-                db.get_by_hash(hash).unwrap().is_some(),
-                "curated item {hash} must survive stale cleanup"
-            );
-        }
-        // The protected tagged row keeps its tag association too.
-        let associations: u32 = db
-            .conn
-            .query_row("SELECT COUNT(*) FROM item_tags", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(associations, 1);
-    }
-
-    #[test]
-    fn stale_delete_skips_items_curated_after_the_scan() {
-        let (_path, db) = temp_db("stale-curated-recheck");
-        let images_dir = crate::core::paths::images_dir();
-        for hash in [811u64, 812] {
-            let image_path = images_dir
-                .join(format!(
-                    "missing-recheck-{hash}-{}-{}.png",
-                    std::process::id(),
-                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-                ))
-                .to_string_lossy()
-                .into_owned();
-            db.conn
-                .execute(
-                    "INSERT INTO clipboard_items \
-                     (content_type, full_text, content_hash, created_at, updated_at, image_path, \
-                      source_app_name) \
-                     VALUES ('image', '', ?1, ?2, ?2, ?3, 'Local App')",
-                    params![hash as i64, "2026-07-28T00:00:00Z", image_path],
-                )
-                .unwrap();
-        }
-
-        let updated_at = "2026-07-28T00:00:00Z"
-            .parse::<chrono::DateTime<chrono::Utc>>()
-            .unwrap();
-        let confirmed: Vec<crate::core::cache_cleanup::ConfirmedStaleItem> = [811u64, 812]
-            .into_iter()
-            .map(|hash| crate::core::cache_cleanup::ConfirmedStaleItem {
-                id: item_id(&db, hash),
-                content_hash: hash,
-                expected_updated_at: updated_at,
-            })
-            .collect();
-
-        // The user notes one item and tags the other between the scan and the
-        // deletion transaction. Identity and filesystem state still match, so
-        // only the shared predicate can stop them.
-        db.conn
-            .execute(
-                "UPDATE clipboard_items SET note = 'keep me' WHERE content_hash = 811",
-                [],
-            )
-            .unwrap();
-        let tag_id = insert_tag(&db, "late-tag", "#FF0000", "2026-07-28T00:00:00Z");
-        tag_item(&db, item_id(&db, 812), tag_id);
-
-        let result = db.delete_stale_items(&confirmed, None).unwrap();
-        assert_eq!(result.deleted_items, 0);
-        assert_eq!(count_items(&db), 2);
     }
 
     // ── touch_items (batch usage-time updates) ──────────────────────

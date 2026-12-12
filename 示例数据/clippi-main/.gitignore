@@ -1,0 +1,34 @@
+# Build artifacts
+target/
+dist/
+
+# Runtime data
+*.db
+clippi.toml
+*.log
+*.log.old
+
+# IDE
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+
+# Claude Code
+.claude/
+CLAUDE.md
+AGENTS.md
+.superpowers/
+.tang/
+
+# Local dev plan
+PLAN.md
+assets/fonts/iconfont.ttf.orig
+assets/fonts/iconfont.ttf.bak
+docs/POST.md
+.env

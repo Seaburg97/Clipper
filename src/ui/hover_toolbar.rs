@@ -62,7 +62,7 @@ impl HoverToolbarProps {
                 .first()
                 .is_some_and(|file| !file.path.is_empty()),
             transfer_pinned: item
-                .tags
+                .transfer_badges
                 .iter()
                 .any(|tag| tag.uid == crate::core::transfer_types::TRANSFER_STATUS_PINNED_UID),
             content_type: item.content_type,
@@ -314,11 +314,6 @@ impl RenderOnce for HoverToolbar {
             ));
 
             // Tag
-            buttons.push((
-                "\u{e886}",
-                "show_tag_picker",
-                Box::new(move |hovered: bool| if hovered { accent } else { icon_color }),
-            ));
 
             // --- Open (one button for the whole family, right of tag) ---
             if let Some(open_action) = single_open_action(&props) {
@@ -369,11 +364,7 @@ impl RenderOnce for HoverToolbar {
                 ));
             }
             // --- Batch tag ---
-            buttons.push((
-                "\u{e886}",
-                "batch_tag",
-                Box::new(move |hovered: bool| if hovered { accent } else { icon_color }),
-            ));
+
             // --- Batch favorite ---
             buttons.push((
                 "\u{e630}",
@@ -459,13 +450,11 @@ impl RenderOnce for HoverToolbar {
                     "open_location" => I18nKey::CtxOpenFolder.text().to_string(),
                     "edit" => I18nKey::CtxEdit.text().to_string(),
                     "edit_note" => I18nKey::EditNote.text().to_string(),
-                    "show_tag_picker" => I18nKey::CtxTag.text().to_string(),
                     "toggle_favorite" if is_favorite => I18nKey::CtxUnfav.text().to_string(),
                     "toggle_favorite" => I18nKey::CtxFav.text().to_string(),
                     "delete" => I18nKey::CtxDelete.text().to_string(),
                     "batch_paste" => I18nKey::CtxBatchPasteN.fmt(&[&selected_count.to_string()]),
                     "merge_selected" => I18nKey::CtxMergeSelected.text().to_string(),
-                    "batch_tag" => I18nKey::CtxBatchTag.text().to_string(),
                     "batch_favorite" => I18nKey::CtxBatchFav.text().to_string(),
                     "batch_delete" => I18nKey::CtxBatchDelete.text().to_string(),
                     "open_transfer_location" => I18nKey::CtxOpenFolder.text().to_string(),

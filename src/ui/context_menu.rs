@@ -39,8 +39,6 @@ pub struct MenuItemContext {
     pub has_hotkey: bool,
     /// True if this file item has been uploaded to the transfer station.
     pub is_transfer: bool,
-    /// True if the transfer station is enabled and has a usable backend.
-    pub transfer_enabled: bool,
 }
 
 impl MenuItemContext {
@@ -74,7 +72,6 @@ impl MenuItemContext {
             ) && !matches!(item.meta_type.as_str(), "link" | "path" | "secret"),
             has_hotkey: !item.custom_hotkey.is_empty(),
             is_transfer,
-            transfer_enabled: false,
         }
     }
 }
@@ -306,14 +303,6 @@ impl ContextMenu {
         }
 
         // Tag
-        items.push(RawMenuItem {
-            label: I18nKey::CtxTag.text().into(),
-            action: "show_tag_picker".into(),
-            icon: "\u{e886}".into(),
-            danger: false,
-            fav: false,
-            shortcut: ctrl_shortcut("T"),
-        });
 
         // --- Open in browser (link only) ---
         if ctx.is_link {
@@ -370,8 +359,8 @@ impl ContextMenu {
                 shortcut: None,
             });
         }
-        // --- Upload to transfer station (file only, not already uploaded) ---
-        if ctx.is_file && !ctx.is_transfer && ctx.transfer_enabled {
+        // --- Add clipboard content to transfer station ---
+        if !ctx.is_transfer {
             items.push(RawMenuItem {
                 label: I18nKey::UploadToTransfer.text().into(),
                 action: "upload_to_transfer".into(),
@@ -450,14 +439,6 @@ impl ContextMenu {
                 danger: false,
                 fav: false,
                 shortcut: None,
-            },
-            RawMenuItem {
-                label: I18nKey::CtxBatchTag.text().into(),
-                action: "show_tag_picker".into(),
-                icon: "\u{e886}".into(),
-                danger: false,
-                fav: false,
-                shortcut: ctrl_shortcut("T"),
             },
             RawMenuItem {
                 label: SEPARATOR_LABEL.into(),

@@ -1,7 +1,7 @@
-//! Filter bar — content type filter buttons + tag filter button.
+//! Clipboard content type and source filters.
 //!
 //! Split out of the legacy combined `SearchBar`: this component owns the type
-//! and tag filter UI plus their floating-panel open states. Keyword input
+//! filter UI plus the configuration panel. Keyword input
 //! lives in `SearchBox`.
 
 use crate::ui::font::fs;
@@ -15,7 +15,6 @@ use crate::core::i18n_keys::I18nKey;
 use crate::state::app::AppState;
 
 use super::clipboard_list::ClipboardListView;
-use super::components::shortcut_hint::external_shortcut;
 use super::theme::ClippiTheme;
 
 pub(crate) struct FilterDef {
@@ -25,11 +24,6 @@ pub(crate) struct FilterDef {
 }
 
 pub(crate) const FILTER_TYPES: &[FilterDef] = &[
-    FilterDef {
-        label_key: I18nKey::FilterTextLabel,
-        key: "plain_text",
-        icon: "\u{e606}",
-    },
     FilterDef {
         label_key: I18nKey::FilterRtfLabel,
         key: "rich_text",
@@ -77,11 +71,11 @@ pub(crate) fn filter_type_display(key: &str) -> Option<(&'static str, String)> {
 }
 const TOOLBAR_GROUP_GAP: f32 = 6.0;
 const TOOLBAR_DIVIDER_WIDTH: f32 = 1.0;
-const TAG_FILTER_BUTTON_WIDTH: f32 = 24.0;
+const FILTER_ACTION_WIDTH: f32 = 24.0;
 const TYPE_FILTER_TEXT_GAP: f32 = 4.0;
 const TYPE_FILTER_ICON_GAP: f32 = 3.0;
 
-/// Rendering and Alt dispatch must use this exact same ordered set.
+/// Return enabled filters in their configured display order.
 pub(crate) fn visible_filter_types(
     config: &[crate::core::settings::TypeFilterEntry],
 ) -> Vec<&'static FilterDef> {
@@ -90,20 +84,6 @@ pub(crate) fn visible_filter_types(
         .filter(|entry| entry.visible)
         .filter_map(|entry| FILTER_TYPES.iter().find(|filter| filter.key == entry.key))
         .collect()
-}
-
-/// Resolve a numbered shortcut against the same ordered filters the bars render.
-pub(crate) fn type_filter_for_shortcut(
-    config: &[crate::core::settings::TypeFilterEntry],
-    enabled: bool,
-    slot: usize,
-) -> Option<&'static str> {
-    if !enabled || slot >= 9 {
-        return None;
-    }
-    visible_filter_types(config)
-        .get(slot)
-        .map(|filter| filter.key)
 }
 
 fn filter_label_width(label: &'static str, window: &Window) -> f32 {
@@ -137,9 +117,9 @@ pub(crate) fn filter_toolbar() -> Div {
 /// Identical trailing action slot for the type and source toolbars.
 pub(crate) fn filter_action_slot() -> Div {
     div()
-        .w(px(TAG_FILTER_BUTTON_WIDTH))
-        .min_w(px(TAG_FILTER_BUTTON_WIDTH))
-        .max_w(px(TAG_FILTER_BUTTON_WIDTH))
+        .w(px(FILTER_ACTION_WIDTH))
+        .min_w(px(FILTER_ACTION_WIDTH))
+        .max_w(px(FILTER_ACTION_WIDTH))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -181,7 +161,7 @@ pub(crate) fn source_app_chip_width(width: f32, visible_types: usize, gap: f32) 
     let columns = visible_types.max(2) as f32;
     let available = (width
         - SEARCH_BAR_HORIZONTAL_PADDING
-        - TAG_FILTER_BUTTON_WIDTH
+        - FILTER_ACTION_WIDTH
         - TOOLBAR_DIVIDER_WIDTH
         - TOOLBAR_GROUP_GAP * 2.)
         .max(0.);
@@ -272,9 +252,8 @@ pub(crate) fn source_app_filter_bar(
 pub struct FilterBar {
     state: Entity<AppState>,
     list_view: Entity<ClipboardListView>,
-    tag_panel_open: bool,
     filter_config_open: bool,
-    alt_shortcuts_available: bool,
+
     theme: ClippiTheme,
     source_scroll: ScrollHandle,
     measured_width: std::rc::Rc<std::cell::Cell<f32>>,
@@ -293,25 +272,15 @@ impl FilterBar {
             source_scroll_left: std::cell::Cell::new(false),
             state,
             list_view,
-            tag_panel_open: false,
             filter_config_open: false,
-            alt_shortcuts_available: false,
+
             theme,
         }
-    }
-
-    pub fn tag_panel_open(&self) -> bool {
-        self.tag_panel_open
     }
 
     pub fn reset_source_scroll(&mut self, cx: &mut Context<Self>) {
         self.source_scroll.set_offset(Point::default());
         self.source_scroll_left.set(false);
-        cx.notify();
-    }
-
-    pub fn close_tag_panel(&mut self, cx: &mut Context<Self>) {
-        self.tag_panel_open = false;
         cx.notify();
     }
 
@@ -322,13 +291,6 @@ impl FilterBar {
     pub fn close_filter_config(&mut self, cx: &mut Context<Self>) {
         self.filter_config_open = false;
         cx.notify();
-    }
-
-    pub fn set_alt_shortcuts_available(&mut self, available: bool, cx: &mut Context<Self>) {
-        if self.alt_shortcuts_available != available {
-            self.alt_shortcuts_available = available;
-            cx.notify();
-        }
     }
 
     pub fn set_theme(&mut self, theme: ClippiTheme, cx: &mut Context<Self>) {
@@ -382,15 +344,7 @@ impl Render for FilterBar {
         let text_2 = theme.text_2;
         let this = cx.entity().clone();
         let state_snapshot = self.state.read(cx);
-        let alt_pressed = self.alt_shortcuts_available
-            && state_snapshot.alt_pressed
-            && state_snapshot.settings.alt_shortcuts_enabled;
-        // Hiding the window leaves the fade transitions mid-flight (no final
-        // frame is rendered), so key them by the hide generation: the next
-        // show starts from settled instead of flashing a stale hint.
-        let alt_hint_generation = state_snapshot.alt_hint_generation;
         let source_enabled = state_snapshot.settings.show_source_app_filter();
-        let has_tag_filter = !state_snapshot.filters.tag_ids.is_empty();
         let viewport = window.viewport_size();
         let measured_width = self.measured_width.get();
         let toolbar_width = if measured_width > 0. {
@@ -404,11 +358,7 @@ impl Render for FilterBar {
             .map(|filter| state_snapshot.filters.is_type_active(filter.key))
             .collect();
         let visible_count = visible_entries.len() as f32;
-        let type_toolbar_width = (toolbar_width
-            - (TOOLBAR_GROUP_GAP * 2.0)
-            - TOOLBAR_DIVIDER_WIDTH
-            - TAG_FILTER_BUTTON_WIDTH)
-            .max(0.0);
+        let type_toolbar_width = toolbar_width.max(0.);
         let text_gap_total = TYPE_FILTER_TEXT_GAP * (visible_count - 1.0).max(0.0);
         let type_slot_width =
             (type_toolbar_width - text_gap_total).max(0.0) / visible_count.max(1.0);
@@ -431,17 +381,6 @@ impl Render for FilterBar {
             visible_entries.len(),
             chip_gap,
         );
-
-        let inactive_button_bg = if theme.bg == rgb(0x191a1b) {
-            rgba(0xffffff0a)
-        } else {
-            rgba(0x00000008)
-        };
-        let toolbar_divider = if theme.bg == rgb(0x191a1b) {
-            rgba(0xffffff18)
-        } else {
-            rgba(0x00000014)
-        };
 
         let type_bar =
             filter_toolbar()
@@ -537,75 +476,14 @@ impl Render for FilterBar {
                                                 },
                                             )
                                             .child(content);
-                                    external_shortcut(
-                                        SharedString::from(format!(
-                                            "filter-shortcut-external-{key}-{alt_hint_generation}"
-                                        )),
-                                        (index + 1).to_string(),
-                                        alt_pressed && index < 9,
-                                        button,
-                                        theme,
-                                        window,
-                                        cx,
-                                    )
+                                    button.into_any_element()
                                 },
                             )),
                     )
                 })
                 .when(visible_entries.is_empty(), |toolbar| {
                     toolbar.child(div().flex_1())
-                })
-                .when(!visible_entries.is_empty(), |toolbar| {
-                    toolbar.child(
-                        div()
-                            .w(px(TOOLBAR_DIVIDER_WIDTH))
-                            .h(px(14.))
-                            .flex_shrink_0()
-                            .bg(toolbar_divider),
-                    )
-                })
-                .child(
-                    filter_action_slot().child(
-                        div()
-                            .id("filter-tags")
-                            .w(px(24.))
-                            .h(px(22.))
-                            .flex_shrink_0()
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .tooltip(|window, cx| {
-                                let label = I18nKey::FilterTagsTooltip.text();
-                                Tooltip::element(move |_window, _cx| {
-                                    div().text_size(fs(10.)).child(label)
-                                })
-                                .build(window, cx)
-                            })
-                            .bg(if has_tag_filter {
-                                theme.accent_overlay()
-                            } else {
-                                inactive_button_bg
-                            })
-                            .cursor(CursorStyle::PointingHand)
-                            .on_mouse_down(MouseButton::Left, {
-                                let this = this.clone();
-                                move |_ev, _window, cx| {
-                                    this.update(cx, |bar, cx| {
-                                        bar.tag_panel_open = !bar.tag_panel_open;
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .child(
-                                div()
-                                    .text_size(fs(14.))
-                                    .font_family("iconfont")
-                                    .text_color(if has_tag_filter { accent } else { text_2 })
-                                    .child("\u{e886}"),
-                            ),
-                    ),
-                );
+                });
         let measured_width = self.measured_width.clone();
         let owner = cx.entity().entity_id();
         div()
@@ -660,8 +538,7 @@ mod tests {
     #[test]
     fn hidden_and_unknown_types_do_not_consume_shortcut_positions() {
         let config: Vec<_> = [
-            ("plain_text", true),
-            ("rich_text", false),
+            ("rich_text", true),
             ("obsolete", true),
             ("image", false),
             ("file", true),
@@ -677,38 +554,12 @@ mod tests {
             .iter()
             .map(|filter| filter.key)
             .collect();
-        assert_eq!(keys, ["plain_text", "file", "link"]);
-    }
-
-    #[test]
-    fn shortcuts_follow_visible_order_and_respect_the_setting() {
-        let config = [
-            ("file", true),
-            ("obsolete", true),
-            ("image", false),
-            ("plain_text", true),
-        ]
-        .into_iter()
-        .map(|(key, visible)| TypeFilterEntry {
-            key: key.into(),
-            visible,
-        })
-        .collect::<Vec<_>>();
-        assert_eq!(
-            super::type_filter_for_shortcut(&config, true, 0),
-            Some("file")
-        );
-        assert_eq!(
-            super::type_filter_for_shortcut(&config, true, 1),
-            Some("plain_text")
-        );
-        assert_eq!(super::type_filter_for_shortcut(&config, true, 2), None);
-        assert_eq!(super::type_filter_for_shortcut(&config, false, 0), None);
+        assert_eq!(keys, ["rich_text", "file", "link"]);
     }
 
     #[test]
     fn reordered_single_and_empty_type_lists_keep_their_visible_order() {
-        let mut config: Vec<_> = ["link", "plain_text", "file"]
+        let mut config: Vec<_> = ["link", "rich_text", "file"]
             .into_iter()
             .map(|key| TypeFilterEntry {
                 key: key.into(),
@@ -720,7 +571,7 @@ mod tests {
                 .iter()
                 .map(|filter| filter.key)
                 .collect::<Vec<_>>(),
-            ["link", "plain_text", "file"]
+            ["link", "rich_text", "file"]
         );
         config[0].visible = false;
         config[1].visible = false;

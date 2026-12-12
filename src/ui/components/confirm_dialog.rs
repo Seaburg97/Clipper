@@ -199,16 +199,6 @@ impl ConfirmDialog {
             .danger(false)
     }
 
-    /// Tag deletion confirmation — explains that the tag is removed from all
-    /// clipboard items while the items themselves are kept.
-    pub fn delete_tag(tag_name: &str) -> Self {
-        Self::new()
-            .title(I18nKey::ConfirmDeleteTagTitle.text())
-            .message(I18nKey::ConfirmDeleteTagMsg.fmt(&[tag_name]))
-            .confirm_label(I18nKey::ConfirmDeleteLabel.text())
-            .danger(true)
-    }
-
     /// Sync backend deletion confirmation.
     pub fn delete_backend() -> Self {
         Self::new()

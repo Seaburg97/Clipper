@@ -1427,11 +1427,9 @@ impl SettingsPanel {
                 match target.merge_from(old_path) {
                     Ok(stats) => {
                         log::info!(
-                            "reset: merged DB — items +{}/~{} tags +{}/~{}",
+                            "reset: merged DB — items +{}/~{}",
                             stats.items_added,
                             stats.items_updated,
-                            stats.tags_added,
-                            stats.tags_updated,
                         );
                     }
                     Err(e) => {

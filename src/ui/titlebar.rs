@@ -10,7 +10,6 @@ use crate::core::i18n_keys::I18nKey;
 use crate::state::app::AppState;
 
 use super::clipboard_list::ClipboardListView;
-use super::components::shortcut_hint::{shortcut_popover, shortcut_progress};
 use super::theme::ClippiTheme;
 
 const TITLEBAR_BUTTON_SIZE: f32 = 28.0;
@@ -28,7 +27,7 @@ fn titlebar_button(id: &'static str, theme: &ClippiTheme) -> Stateful<Div> {
         .hover(|style| style.bg(theme.btn_hover))
 }
 
-fn titlebar_logo_image() -> Arc<Image> {
+pub(crate) fn titlebar_logo_image() -> Arc<Image> {
     static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
     LOGO.get_or_init(|| {
         Arc::new(Image::from_bytes(
@@ -42,7 +41,6 @@ fn titlebar_logo_image() -> Arc<Image> {
 pub enum TitlebarEvent {
     TogglePin,
     ToggleTransfer,
-    ToggleEmoji,
     OpenSettings,
 }
 
@@ -50,11 +48,7 @@ pub struct Titlebar {
     state: Entity<AppState>,
     list_view: Entity<ClipboardListView>,
     pinned: bool,
-    emoji_active: bool,
-    alt_shortcuts_available: bool,
-    emoji_shortcut_available: bool,
-    hotkeys_shortcut_available: bool,
-    transfer_shortcut_available: bool,
+
     theme: ClippiTheme,
 }
 
@@ -68,11 +62,7 @@ impl Titlebar {
             state,
             list_view,
             pinned: false,
-            emoji_active: false,
-            alt_shortcuts_available: false,
-            emoji_shortcut_available: false,
-            hotkeys_shortcut_available: false,
-            transfer_shortcut_available: false,
+
             theme,
         }
     }
@@ -80,34 +70,6 @@ impl Titlebar {
     pub fn set_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
         self.pinned = pinned;
         cx.notify();
-    }
-
-    pub fn set_emoji_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.emoji_active != active {
-            self.emoji_active = active;
-            cx.notify();
-        }
-    }
-
-    pub fn set_alt_shortcuts_available(
-        &mut self,
-        available: bool,
-        emoji_available: bool,
-        hotkeys_available: bool,
-        transfer_available: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.alt_shortcuts_available != available
-            || self.emoji_shortcut_available != emoji_available
-            || self.hotkeys_shortcut_available != hotkeys_available
-            || self.transfer_shortcut_available != transfer_available
-        {
-            self.alt_shortcuts_available = available;
-            self.emoji_shortcut_available = emoji_available;
-            self.hotkeys_shortcut_available = hotkeys_available;
-            self.transfer_shortcut_available = transfer_available;
-            cx.notify();
-        }
     }
 
     pub fn set_theme(&mut self, theme: ClippiTheme, cx: &mut Context<Self>) {
@@ -119,70 +81,24 @@ impl Titlebar {
 impl EventEmitter<TitlebarEvent> for Titlebar {}
 
 impl Render for Titlebar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let (hotkeys_active, fav_active, show_hotkeys_filter, show_favorites_filter) = {
+        let (hotkeys_active, show_hotkeys_filter) = {
             let state = self.state.read(cx);
-            let hotkeys_active = state.filters.is_hotkeys_active();
-            let fav_active = state.filters.is_favorites_active();
-            (
-                hotkeys_active,
-                fav_active,
-                hotkeys_active || state.has_hotkey_items,
-                fav_active || state.has_favorite_items,
-            )
+            let active = state.filters.is_hotkeys_active();
+            (active, active || state.has_hotkey_items)
         };
-        let state = self.state.read(cx);
-        let alt_pressed = state.alt_pressed && state.settings.alt_shortcuts_enabled;
-        let emoji_enabled = state.settings.emoji_panel_enabled;
-        // Hiding the window leaves the fade transitions mid-flight (no final
-        // frame is rendered), so key them by the hide generation: the next
-        // show starts from settled instead of flashing a stale hint.
-        let hint_generation = state.alt_hint_generation;
-        let favorite_hint_progress = shortcut_progress(
-            ("titlebar-favorites-shortcut", hint_generation),
-            alt_pressed && self.alt_shortcuts_available && show_favorites_filter,
-            window,
-            cx,
-        );
-        let emoji_hint_progress = shortcut_progress(
-            ("titlebar-emoji-shortcut", hint_generation),
-            alt_pressed && self.emoji_shortcut_available && emoji_enabled,
-            window,
-            cx,
-        );
         let (transfer_active, show_transfer_filter) = {
             let state = self.state.read(cx);
-            (
-                state.transfer_filter_active,
-                state.settings.transfer_station_enabled,
-            )
+            (state.file_station_visible, true)
         };
-        let hotkeys_hint_progress = shortcut_progress(
-            ("titlebar-hotkeys-shortcut", hint_generation),
-            alt_pressed && self.hotkeys_shortcut_available && show_hotkeys_filter,
-            window,
-            cx,
-        );
-        let transfer_hint_progress = shortcut_progress(
-            ("titlebar-transfer-shortcut", hint_generation),
-            alt_pressed && self.transfer_shortcut_available && show_transfer_filter,
-            window,
-            cx,
-        );
         let pinned = self.pinned;
-        let emoji_active = self.emoji_active;
-        let emoji_titlebar = cx.entity().clone();
         let accent = theme.accent;
         let text_2 = theme.text_2;
-        let fav_color = theme.fav_color;
         let hotkey_state = self.state.clone();
         let hotkey_list_view = self.list_view.clone();
-        let fav_state = self.state.clone();
-        let fav_list_view = self.list_view.clone();
         let transfer_titlebar = cx.entity().clone();
         let hotkey_titlebar = cx.entity().clone();
-        let fav_titlebar = cx.entity().clone();
         let pin_titlebar = cx.entity().clone();
         let settings_titlebar = cx.entity().clone();
         let logo = titlebar_logo_image();
@@ -239,200 +155,70 @@ impl Render for Titlebar {
                     .items_center()
                     .gap(px(2.))
                     .pr(px(4.))
-                    .when(emoji_enabled, |bar| {
-                        bar.child(
-                            div()
-                                .relative()
-                                .child(
-                                    titlebar_button("titlebar-emoji", theme)
-                                        .when(emoji_active, |button| button.bg(theme.accent_soft))
-                                        .tooltip(|window, cx| {
-                                            Tooltip::element(|_, _| {
-                                                div()
-                                                    .text_size(fs(10.))
-                                                    .child(I18nKey::EmojiPanel.text())
-                                            })
-                                            .build(window, cx)
-                                        })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            emoji_titlebar.update(cx, |_, cx| {
-                                                cx.emit(TitlebarEvent::ToggleEmoji)
-                                            });
-                                        })
-                                        .child(
-                                            svg()
-                                                .path("picker-icons/smile.svg")
-                                                .size(px(17.))
-                                                .text_color(if emoji_active {
-                                                    accent
-                                                } else {
-                                                    text_2
-                                                }),
-                                        ),
-                                )
-                                .when(
-                                    self.emoji_shortcut_available && emoji_hint_progress > 0.001,
-                                    |slot| {
-                                        slot.child(shortcut_popover(
-                                            "E",
-                                            emoji_hint_progress,
-                                            theme,
-                                        ))
-                                    },
-                                ),
-                        )
-                    })
                     // --- Custom hotkey filter button (28x28) ---
                     .when(show_hotkeys_filter, |bar| {
                         bar.child(
-                            div()
-                                .relative()
-                                .child(
-                                    titlebar_button("titlebar-hotkeys-filter", theme)
-                                        .tooltip(|window, cx| {
-                                            let label = I18nKey::TitlebarTooltipHotkeys.text();
-                                            Tooltip::element(move |_window, _cx| {
-                                                div().text_size(fs(10.)).child(label)
-                                            })
-                                            .build(window, cx)
+                            div().relative().child(
+                                titlebar_button("titlebar-hotkeys-filter", theme)
+                                    .tooltip(|window, cx| {
+                                        let label = I18nKey::TitlebarTooltipHotkeys.text();
+                                        Tooltip::element(move |_window, _cx| {
+                                            div().text_size(fs(10.)).child(label)
                                         })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_ev, _window, cx| {
-                                                let items =
-                                                    hotkey_state.update(cx, |state, _cx| {
-                                                        state.toggle_hotkeys_filter();
-                                                        state.visible_items()
-                                                    });
-                                                hotkey_list_view.update(cx, |list, cx| {
-                                                    list.set_items(items, cx)
-                                                });
-                                                hotkey_titlebar
-                                                    .update(cx, |_titlebar, cx| cx.notify());
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(fs(15.))
-                                                .font_family("iconfont")
-                                                .text_color(if hotkeys_active {
-                                                    accent
-                                                } else {
-                                                    text_2
-                                                })
-                                                .child("\u{e66b}"),
-                                        ),
-                                )
-                                .when(
-                                    self.hotkeys_shortcut_available
-                                        && hotkeys_hint_progress > 0.001,
-                                    |slot| {
-                                        slot.child(shortcut_popover(
-                                            "H",
-                                            hotkeys_hint_progress,
-                                            theme,
-                                        ))
-                                    },
-                                ),
+                                        .build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
+                                        let items = hotkey_state.update(cx, |state, _cx| {
+                                            state.toggle_hotkeys_filter();
+                                            state.visible_items()
+                                        });
+                                        hotkey_list_view
+                                            .update(cx, |list, cx| list.set_items(items, cx));
+                                        hotkey_titlebar.update(cx, |_titlebar, cx| cx.notify());
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(fs(15.))
+                                            .font_family("iconfont")
+                                            .text_color(if hotkeys_active {
+                                                accent
+                                            } else {
+                                                text_2
+                                            })
+                                            .child("\u{e66b}"),
+                                    ),
+                            ),
                         )
                     })
                     // --- Transfer station filter button (28x28) ---
                     .when(show_transfer_filter, |bar| {
                         bar.child(
-                            div()
-                                .relative()
-                                .child(
-                                    titlebar_button("titlebar-transfer-filter", theme)
-                                        .tooltip(|window, cx| {
-                                            let label = I18nKey::TransferStation.text();
-                                            Tooltip::element(move |_window, _cx| {
-                                                div().text_size(fs(10.)).child(label)
-                                            })
-                                            .build(window, cx)
+                            div().relative().child(
+                                titlebar_button("titlebar-transfer-filter", theme)
+                                    .tooltip(|window, cx| {
+                                        let label = I18nKey::TransferStation.text();
+                                        Tooltip::element(move |_window, _cx| {
+                                            div().text_size(fs(10.)).child(label)
                                         })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_ev, _window, cx| {
-                                                transfer_titlebar.update(cx, |_titlebar, cx| {
-                                                    cx.emit(TitlebarEvent::ToggleTransfer);
-                                                });
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(fs(15.))
-                                                .font_family("iconfont")
-                                                .text_color(if transfer_active {
-                                                    accent
-                                                } else {
-                                                    text_2
-                                                })
-                                                .child("\u{e794}"),
-                                        ),
-                                )
-                                .when(
-                                    self.transfer_shortcut_available
-                                        && transfer_hint_progress > 0.001,
-                                    |slot| {
-                                        slot.child(shortcut_popover(
-                                            "T",
-                                            transfer_hint_progress,
-                                            theme,
-                                        ))
-                                    },
-                                ),
-                        )
-                    })
-                    // --- Fav filter button (28x28) ---
-                    .when(show_favorites_filter, |bar| {
-                        bar.child(
-                            div()
-                                .relative()
-                                .child(
-                                    titlebar_button("titlebar-favorites-filter", theme)
-                                        .tooltip(|window, cx| {
-                                            let label = I18nKey::TitlebarTooltipFavorites.text();
-                                            Tooltip::element(move |_window, _cx| {
-                                                div().text_size(fs(10.)).child(label)
+                                        .build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
+                                        transfer_titlebar.update(cx, |_titlebar, cx| {
+                                            cx.emit(TitlebarEvent::ToggleTransfer);
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(fs(15.))
+                                            .font_family("iconfont")
+                                            .text_color(if transfer_active {
+                                                accent
+                                            } else {
+                                                text_2
                                             })
-                                            .build(window, cx)
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_ev, _window, cx| {
-                                                let items = fav_state.update(cx, |state, _cx| {
-                                                    state.toggle_favorites_filter();
-                                                    state.visible_items()
-                                                });
-                                                fav_list_view.update(cx, |list, cx| {
-                                                    list.set_items(items, cx)
-                                                });
-                                                fav_titlebar
-                                                    .update(cx, |_titlebar, cx| cx.notify());
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(fs(15.))
-                                                .font_family("iconfont")
-                                                .text_color(if fav_active {
-                                                    fav_color
-                                                } else {
-                                                    text_2
-                                                })
-                                                .child("\u{e630}"),
-                                        ),
-                                )
-                                .when(
-                                    self.alt_shortcuts_available && favorite_hint_progress > 0.001,
-                                    |slot| {
-                                        slot.child(shortcut_popover(
-                                            "D",
-                                            favorite_hint_progress,
-                                            theme,
-                                        ))
-                                    },
-                                ),
+                                            .child("\u{e794}"),
+                                    ),
+                            ),
                         )
                     })
                     // --- Pin button (28x28) ---

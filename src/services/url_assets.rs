@@ -20,6 +20,13 @@ const URL_ASSET_WORKERS: usize = 2;
 const MAX_URL_ASSET_QUEUE: usize = 128;
 
 enum UrlAssetJob {
+    Favorite {
+        url: String,
+        content_hash: u64,
+        db_path: String,
+        needs_refresh: Arc<AtomicBool>,
+        sync_dirty: Arc<AtomicBool>,
+    },
     Favicon {
         url: String,
     },
@@ -81,6 +88,21 @@ fn submit(job: UrlAssetJob) {
 
 fn run_job(job: UrlAssetJob) {
     match job {
+        UrlAssetJob::Favorite {
+            url,
+            content_hash,
+            db_path,
+            needs_refresh,
+            sync_dirty,
+        } => {
+            if crate::services::favorites::fill_bookmark_title(&url, content_hash, &db_path) {
+                needs_refresh.store(true, Ordering::SeqCst);
+                sync_dirty.store(true, Ordering::SeqCst);
+            }
+            if crate::services::favicon::favicon_cache_path(&url).is_none() {
+                crate::services::favicon::cache_site_favicon(&url);
+            }
+        }
         UrlAssetJob::Favicon { url } => {
             cache_favicon_for_user_requested_link(&url);
         }
@@ -121,6 +143,22 @@ fn run_job(job: UrlAssetJob) {
             }
         }
     }
+}
+
+pub(crate) fn spawn_favorite_metadata(
+    url: String,
+    content_hash: u64,
+    db_path: String,
+    needs_refresh: Arc<AtomicBool>,
+    sync_dirty: Arc<AtomicBool>,
+) {
+    submit(UrlAssetJob::Favorite {
+        url,
+        content_hash,
+        db_path,
+        needs_refresh,
+        sync_dirty,
+    });
 }
 
 /// Cache the favicon of a link the user just captured or wrote by hand, and
@@ -230,7 +268,7 @@ pub fn spawn_link_metadata(
 /// of sync semantics and should not mark items dirty or change `updated_at`.
 pub fn backfill_link_favicons_from_db(db: &Mutex<Database>) -> usize {
     let urls = match db.lock() {
-        Ok(db) => match db.get_all_sync_items_with_tags(false) {
+        Ok(db) => match db.get_all_sync_items(false) {
             Ok(items) => items
                 .into_iter()
                 .filter(|item| item.meta_type == "link")

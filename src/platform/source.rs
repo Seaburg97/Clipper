@@ -56,12 +56,23 @@ mod windows_impl {
 
     /// Build `SourceAppInfo` from an executable path.
     fn source_info_from_exe(exe_path: &str) -> Option<SourceAppInfo> {
-        let app_name = extract_app_name(exe_path);
-        let icon_base64 = extract_icon_base64(exe_path).unwrap_or_default();
-        Some(SourceAppInfo {
-            app_name,
-            icon_base64,
-        })
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, SourceAppInfo>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(info) = cache.lock().unwrap_or_else(|error| error.into_inner()).get(exe_path).cloned() {
+            return Some(info);
+        }
+        // Shell icon extraction can load executable resources and shell extensions.
+        // Do it once per source executable, not on every clipboard notification.
+        let info = SourceAppInfo {
+            app_name: extract_app_name(exe_path),
+            icon_base64: extract_icon_base64(exe_path).unwrap_or_default(),
+        };
+        let mut entries = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if entries.len() >= 64 { entries.clear(); }
+        entries.insert(exe_path.to_string(), info.clone());
+        Some(info)
     }
 
     fn is_proxy_process(exe_path: &str) -> bool {

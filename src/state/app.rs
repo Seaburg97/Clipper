@@ -10,21 +10,46 @@ use crate::core::html_text;
 use crate::core::i18n_keys::I18nKey;
 use crate::core::settings::AppSettings;
 use crate::core::transfer_types::{
-    TRANSFER_BLUE, TRANSFER_STATUS_CLOUD_UID, TRANSFER_STATUS_DOWNLOADING_UID,
-    TRANSFER_STATUS_LOCAL_UID, TRANSFER_STATUS_PINNED_UID, TRANSFER_STATUS_RETENTION_UID,
+    TRANSFER_STATUS_CLOUD_UID, TRANSFER_STATUS_DOWNLOADING_UID, TRANSFER_STATUS_LOCAL_UID,
+    TRANSFER_STATUS_PINNED_UID, TRANSFER_STATUS_RETENTION_UID,
 };
-use crate::core::types::next_tag_color;
 use crate::core::types::ClipboardItem;
 use crate::core::types::ContentType;
 use crate::core::types::FileData;
 use crate::core::types::RichData;
-use crate::core::types::TagInfo;
-use crate::services::update::{UpdateInfo, UpdatePhase};
+use crate::core::types::TransferBadge;
+
 use crate::state::sync::SyncState;
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+const HISTORY_PAGE_SIZE: usize = 50;
+
+#[derive(Clone, PartialEq, Eq)]
+struct HistoryQuery {
+    filters: ClipboardFilters,
+    created: bool,
+    favorites_first: bool,
+    foreign_paths: bool,
+    max_items: u32,
+}
+struct HistoryPaging {
+    batch: usize,
+    limit: usize,
+    offset: usize,
+    more: bool,
+    generation: u64,
+    query: Option<HistoryQuery>,
+    data_revision: Option<(i64, u64)>,
+}
+impl Default for HistoryPaging {
+    fn default() -> Self {
+        Self { batch: HISTORY_PAGE_SIZE, limit: HISTORY_PAGE_SIZE, offset: 0,
+            more: false, generation: 0, query: None, data_revision: None }
+    }
+}
 
 const KEYWORD_SEARCH_PAGE_SIZE: usize = 128;
 const KEYWORD_SEARCH_MIN_SCAN_LIMIT: usize = 1_000;
@@ -90,7 +115,7 @@ fn empty_editor_item() -> ClipboardItem {
         source_app_name: String::new(),
         source_app_icon: String::new(),
         size: 0,
-        tags: Vec::new(),
+        transfer_badges: Vec::new(),
         meta_type: String::new(),
         custom_hotkey: String::new(),
         custom_hotkey_format: String::new(),
@@ -121,24 +146,20 @@ pub struct AppState {
     pub db: Database,
     /// Clipboard items loaded from DB
     pub items: Vec<ClipboardItem>,
+    /// Only the displayed main panel keeps the history list resident.
+    main_window_visible: bool,
+    history_paging: HistoryPaging,
     pub source_app_names: Vec<String>,
     pub source_app_icons: std::collections::HashMap<String, std::path::PathBuf>,
     /// In-memory image placeholders awaiting background persistence.
     /// Not persisted; consumed by the list view for immediate feedback.
     pub pending_images: Vec<crate::core::types::PendingImageView>,
     /// All tags loaded from DB
-    pub tags: Vec<TagInfo>,
     /// Active filter state
     pub filters: ClipboardFilters,
-    /// The quick popup's own filter state, used only while the two windows keep
-    /// their filters separate (`quick_window_sync_filters` off): which tags and
-    /// types are selected, whether only favorites are shown. While the setting
-    /// is on this copy is unused — the popup shares `filters` with the main
-    /// list. The type filter configuration and the pinned tags are settings, not
-    /// filter state, and stay shared either way.
-    pub quick_filters: ClipboardFilters,
-    /// Page used when the quick popup cannot share the main list, including
-    /// when either window has its own search query.
+    /// Independent type, tag and source filters for the favorites panel.
+
+    /// Favorites-panel results, independent of the main history search.
     quick_items: Vec<ClipboardItem>,
     quick_keyword: String,
     /// Whether the quick popup is on screen.
@@ -149,40 +170,6 @@ pub struct AppState {
     /// popup reloads itself whenever it opens (`WindowManager::show_quick_window`),
     /// so a hidden page can stay stale and the rebuild is skipped.
     pub quick_window_visible: bool,
-    /// Whether the Alt modifier is currently held down.
-    ///
-    /// Updated from the window's modifiers-changed callback; drives the
-    /// floating shortcut badges and Alt+key dispatch.
-    pub alt_pressed: bool,
-    /// Whether the main window currently owns the keyboard focus.
-    ///
-    /// Tracked from the window's activation observer. The live-keyboard
-    /// reconciliation of the hint badges (`WindowManager::poll_alt_hint`)
-    /// only runs while this is true: a panel that is visible but not focused
-    /// must not light up because Alt was pressed in another window.
-    pub main_window_active: bool,
-    /// One-shot gate for the Alt hints: while set, an Alt that is already held
-    /// does not reveal the badges.
-    ///
-    /// The panel is usually summoned with an Alt+key hotkey, and both
-    /// platforms refresh the window's modifier snapshot from the physical
-    /// keyboard the moment it gains focus. Without the gate the badges would
-    /// light up for the summoning gesture itself — a gesture aimed at opening
-    /// the panel, not at asking for hints — and then stick, because the
-    /// release that follows is routinely delivered before the window owns the
-    /// keyboard (and Windows then suppresses the redundant
-    /// `ModifiersChanged`). The gate is cleared as soon as Alt is observed
-    /// released, so the next press reveals the hints normally.
-    pub alt_hint_gated: bool,
-    /// Bumped when the window hides, so the hint fade transitions restart
-    /// instead of resuming the previous session's progress.
-    ///
-    /// Hiding the window does not render a final frame: a hint that was
-    /// visible when the user closed the panel is left at the end of its
-    /// fade-in. Without a fresh key the next show would paint that hint at
-    /// full brightness and only then fade it out over the freshly opened
-    /// panel. The views that own the transitions key them with this value.
-    pub alt_hint_generation: u64,
     /// Whether any persisted item currently has a custom hotkey.
     pub has_hotkey_items: bool,
     /// Whether any persisted item is currently favorited.
@@ -192,7 +179,6 @@ pub struct AppState {
     /// Whether the "clear data" dialog includes favorites, tagged items, and
     /// noted items in the deletion. All three are kept by default.
     pub clear_data_include_favorites: bool,
-    pub clear_data_include_tagged: bool,
     pub clear_data_include_noted: bool,
     /// Row count the "clear data" dialog reports for the current selection.
     pub clear_data_deletable_count: u32,
@@ -200,6 +186,10 @@ pub struct AppState {
     pub has_transfer_files: bool,
     /// Whether the transfer station filter/view is active.
     pub transfer_filter_active: bool,
+    /// Local file/folder card library; independent of remote transfers.
+    pub file_station_visible: bool,
+    pub continuous_copy: crate::core::copy_queue::CopyQueue<ClipboardItem>,
+    pub copied_previews: std::collections::VecDeque<crate::core::types::ClipboardItem>,
     /// Resolved transfer entries (manifest entries with is_local status).
     /// Populated when `transfer_filter_active` is true, cleared when false.
     pub transfer_entries: Vec<crate::core::transfer_types::ResolvedEntry>,
@@ -219,10 +209,6 @@ pub struct AppState {
     pub transfer_refreshing: bool,
     /// Currently selected item IDs (for batch operations)
     pub selected_ids: Vec<i64>,
-    /// Tag editing state for TagFilterPanel overlay
-    pub editing_tag_id: i64,
-    pub editing_tag_name: String,
-    pub editing_tag_color: String,
     /// Clipboard item editing state for the GPUI edit panel.
     pub editing_item_id: i64,
     pub editing_item: Option<ClipboardItem>,
@@ -287,10 +273,6 @@ pub struct AppState {
     pub pending_single_hotkey: Option<String>,
     /// GPUI-facing sync status and backend snapshots.
     pub sync: SyncState,
-    /// Update available info (set by WM poll, consumed by RootView + settings).
-    pub update_available: Option<UpdateInfo>,
-    /// Current update phase (for UI display).
-    pub update_phase: UpdatePhase,
 }
 
 /// Whether an item renders through the HTML branch of `display_kind()`.
@@ -378,12 +360,6 @@ fn item_matches_normalized_terms(item: &ClipboardItem, terms: &[String]) -> bool
 
     let note_field =
         (!item.note.is_empty()).then(|| crate::core::search::TextField::new(item.note.as_str()));
-    let tag_fields: Vec<crate::core::search::TextField<'_>> = item
-        .tags
-        .iter()
-        .filter(|tag| !tag.name.is_empty())
-        .map(|tag| crate::core::search::TextField::new(tag.name.as_str()))
-        .collect();
 
     terms.iter().all(|term| {
         if full_field.matches(term) {
@@ -403,7 +379,7 @@ fn item_matches_normalized_terms(item: &ClipboardItem, terms: &[String]) -> bool
         if note_field.as_ref().is_some_and(|field| field.matches(term)) {
             return true;
         }
-        tag_fields.iter().any(|field| field.matches(term))
+        false
     })
 }
 
@@ -469,21 +445,6 @@ fn shrink_item_for_list(item: &mut ClipboardItem) {
     item.rich_data = preview.to_json();
 }
 
-/// Keep database order for new tags, appended after explicitly ordered tags.
-fn sort_tags(tags: &mut [TagInfo], order: &[String]) {
-    let positions: std::collections::HashMap<&str, usize> = order
-        .iter()
-        .enumerate()
-        .map(|(index, uid)| (uid.as_str(), index))
-        .collect();
-    tags.sort_by_key(|tag| {
-        positions
-            .get(tag.uid.as_str())
-            .copied()
-            .unwrap_or(usize::MAX)
-    });
-}
-
 /// Stable reorder for usage-time updates, mirroring the database sort.
 /// `created_at` ordering keeps positions; favorites-first keyword searches
 /// reorder only inside each favorite group (all favorites lead the list).
@@ -509,6 +470,47 @@ fn dedupe_ids(ids: &[i64]) -> Vec<i64> {
     ids.iter().copied().filter(|id| seen.insert(*id)).collect()
 }
 
+/// Local favorites order uses content hashes so database IDs can change safely.
+fn sort_favorites(
+    items: &mut [ClipboardItem],
+    mode: crate::core::settings::FavoritesSort,
+    order: &[String],
+) {
+    use crate::core::settings::FavoritesSort;
+    match mode {
+        FavoritesSort::Manual => {
+            let ranks: std::collections::HashMap<_, _> = order
+                .iter()
+                .enumerate()
+                .map(|(i, key)| (key.as_str(), i))
+                .collect();
+            items.sort_by_key(|item| {
+                (
+                    ranks
+                        .get(item.content_hash.to_string().as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX),
+                    std::cmp::Reverse(item.updated_at),
+                    item.id,
+                )
+            });
+        }
+        FavoritesSort::Time => {
+            items.sort_by_key(|item| (std::cmp::Reverse(item.updated_at), item.id))
+        }
+        FavoritesSort::Name => items.sort_by_cached_key(|item| {
+            let files = FileData::from_json(&item.file_data);
+            let name = files
+                .files
+                .first()
+                .map(|file| file.name.as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| item.full_text.lines().next().unwrap_or(""));
+            (name.trim().to_lowercase(), item.id)
+        }),
+    }
+}
+
 impl AppState {
     /// Privacy choices affect previews only; persisted clipboard contents remain intact.
     pub fn toggle_privacy_protection_type(&mut self, kind: &str) {
@@ -525,19 +527,9 @@ impl AppState {
     }
 
     /// Open the database and load initial data.
-    pub fn new(settings: AppSettings) -> Self {
+    pub fn new(settings: AppSettings, main_window_visible: bool) -> Self {
         let db_path = settings.resolve_db_path();
         crate::core::paths::init_images_dir(&settings.db_path);
-        let order_by = if settings.sort_by_created {
-            "created_at"
-        } else {
-            "updated_at"
-        };
-        let query_limit = if settings.max_items == 0 {
-            200
-        } else {
-            (settings.max_items as usize).saturating_mul(2).max(200)
-        };
         let db = Database::open(&db_path.to_string_lossy())
             .unwrap_or_else(|e| panic!("Failed to open database at {db_path:?}: {e}"));
         // Startup cleanup is deferred to the first WindowManager poll tick
@@ -545,67 +537,40 @@ impl AppState {
         // schedules the work on a background thread.
         let initial_cleanup_dirty = false;
 
-        let items = db
-            .load_filtered_list_with_tags(&ClipboardFilters::default(), query_limit, order_by)
-            .unwrap_or_else(|e| {
-                log::error!("Failed to load initial items: {e}");
-                Vec::new()
-            });
-
-        let mut tags = db.get_all_tags().unwrap_or_else(|e| {
-            log::error!("Failed to load tags: {e}");
-            Vec::new()
-        });
-
-        sort_tags(&mut tags, &settings.tag_order);
         let sync = SyncState::from_settings(&settings);
         let stats = db.load_titlebar_stats().unwrap_or_else(|e| {
             log::error!("Failed to load titlebar stats: {e}");
             crate::core::db::TitlebarStats::default()
         });
 
-        Self {
-            source_app_icons: if settings.show_source_app_filter() {
-                db.source_app_icon_paths().unwrap_or_else(|error| {
-                    log::error!("Failed to load source app icons: {error}");
-                    Default::default()
-                })
-            } else {
-                Default::default()
-            },
-            source_app_names: if settings.show_source_app_filter() {
-                db.source_app_names().unwrap_or_else(|error| {
-                    log::error!("Failed to load source apps: {error}");
-                    Vec::new()
-                })
-            } else {
-                Vec::new()
-            },
+        let mut state = Self {
+            source_app_icons: Default::default(),
+            source_app_names: Vec::new(),
             settings,
             db,
-            items,
+            items: Vec::new(),
+            main_window_visible,
+            history_paging: HistoryPaging::default(),
             pending_images: Vec::new(),
-            tags,
             filters: ClipboardFilters::default(),
-            quick_filters: ClipboardFilters::default(),
+
             quick_items: Vec::new(),
             quick_keyword: String::new(),
             quick_window_visible: false,
-            alt_pressed: false,
-            main_window_active: false,
-            alt_hint_gated: false,
-            alt_hint_generation: 0,
+
             last_usage_touched_ids: Vec::new(),
             usage_sync_requires_full_reload: false,
             has_hotkey_items: stats.has_hotkey_items,
             has_favorite_items: stats.has_favorite_items,
             clearable_history_count: stats.clearable_history_count,
             clear_data_include_favorites: false,
-            clear_data_include_tagged: false,
             clear_data_include_noted: false,
             clear_data_deletable_count: 0,
             has_transfer_files: false,
             transfer_filter_active: false,
+            file_station_visible: false,
+            continuous_copy: Default::default(),
+            copied_previews: std::collections::VecDeque::new(),
             transfer_entries: Vec::new(),
             pending_transfer_commands: VecDeque::new(),
             pending_transfer_downloads: HashSet::new(),
@@ -614,9 +579,6 @@ impl AppState {
             transfer_busy: false,
             transfer_refreshing: false,
             selected_ids: Vec::new(),
-            editing_tag_id: -1,
-            editing_tag_name: String::new(),
-            editing_tag_color: "#3B82F6".into(),
             editing_item_id: -1,
             editing_item: None,
             editing_is_new: false,
@@ -638,9 +600,9 @@ impl AppState {
             recording_paste_plain_hotkey: false,
             pending_single_hotkey: None,
             sync,
-            update_available: None,
-            update_phase: UpdatePhase::Idle,
-        }
+        };
+        if main_window_visible { state.reload_items(); }
+        state
     }
 
     /// Check whether a mutation on this item should mark sync as dirty.
@@ -680,8 +642,86 @@ impl AppState {
             }
         } else {
             self.filters.clear_source_apps();
-            self.quick_filters.clear_source_apps();
         }
+    }
+
+    fn history_query(&self) -> HistoryQuery {
+        HistoryQuery { filters: self.filters.clone(), created: self.settings.sort_by_created,
+            favorites_first: self.settings.search_favorites_first,
+            foreign_paths: self.settings.filter_foreign_paths, max_items: self.settings.max_items }
+    }
+
+    fn reset_history_paging(&mut self) {
+        self.history_paging.limit = self.history_paging.batch;
+        self.history_paging.offset = 0;
+        self.history_paging.more = false;
+        self.history_paging.query = None;
+        self.history_paging.generation = self.history_paging.generation.wrapping_add(1);
+    }
+
+    fn history_item_allowed(&self, item: &ClipboardItem) -> bool {
+        (item.content_type != ContentType::File || !FileData::from_json(&item.file_data).is_transfer())
+            && (!self.settings.filter_foreign_paths || item.meta_type != "path"
+                || crate::core::types::path_is_native(&item.full_text))
+    }
+
+    /// The raw offset advances even through pages containing only excluded paths.
+    fn history_page(&self, limit: usize, mut offset: usize)
+        -> rusqlite::Result<(Vec<ClipboardItem>, usize, bool)> {
+        let mut items = Vec::new();
+        let cap = i64::MAX as usize;
+        let mut exhausted = false;
+        while items.len() < limit && offset < cap {
+            let take = HISTORY_PAGE_SIZE.min(limit - items.len()).min(cap - offset);
+            let mut page = if offset == 0 {
+                self.db.load_filtered_list(&self.filters, take, self.order_by())?
+            } else {
+                self.db.load_filtered_list_page(&self.filters, take, offset, self.order_by())?
+            };
+            let count = page.len();
+            offset += count;
+            page.retain(|item| self.history_item_allowed(item));
+            items.extend(page);
+            if count < take { exhausted = true; break; }
+        }
+        Ok((items, offset, !exhausted && offset < cap))
+    }
+
+    pub fn history_page_token(&self) -> Option<u64> {
+        (self.main_window_visible && !self.transfer_filter_active && self.history_paging.more)
+            .then_some(self.history_paging.generation)
+    }
+
+    pub fn load_more_history(&mut self, token: u64) -> bool {
+        if self.history_page_token() != Some(token) { return false; }
+        let query = self.history_query();
+        if self.history_paging.query.as_ref() != Some(&query) {
+            self.reload_items();
+            return true;
+        }
+        let previous = self.items.len();
+        self.history_paging.limit = self.history_paging.limit
+            .saturating_add(self.history_paging.batch);
+        // Search keeps its existing full-content matching/favorites-first rules.
+        // A changed database rebuilds the loaded prefix before using offsets.
+        if self.filters.has_keyword() || self.db.data_revision().ok() != self.history_paging.data_revision {
+            self.reload_items();
+            return self.items.len() != previous;
+        }
+        match self.history_page(self.history_paging.batch, self.history_paging.offset) {
+            Ok((items, offset, more)) => {
+                let mut seen: HashSet<i64> = self.items.iter().map(|item| item.id).collect();
+                self.items.extend(items.into_iter().filter(|item| seen.insert(item.id)));
+                self.history_paging.offset = offset;
+                self.history_paging.more = more;
+                self.history_paging.generation = self.history_paging.generation.wrapping_add(1);
+            }
+            Err(error) => {
+                self.history_paging.more = false;
+                log::error!("Failed to load next history page: {error}");
+            }
+        }
+        self.items.len() != previous
     }
 
     /// Reload items from database with current filters.
@@ -690,6 +730,19 @@ impl AppState {
     /// every background reload, so the per-call work is kept to what the
     /// current window can actually show and a slow pass leaves a log line.
     pub fn reload_items(&mut self) {
+        if !self.main_window_visible {
+            // Retain only a dirty marker while both panels are hidden. A visible
+            // favorites panel refreshes its own page, never the whole history.
+            self.needs_reload.store(!self.quick_window_visible, Ordering::SeqCst);
+            if self.quick_window_visible { self.reload_quick_items(); }
+            return;
+        }
+        let query = self.history_query();
+        if self.history_paging.query.as_ref() != Some(&query) {
+            self.reset_history_paging();
+            self.history_paging.query = Some(query);
+        }
+        self.history_paging.generation = self.history_paging.generation.wrapping_add(1);
         let started = Instant::now();
         // A full reload satisfies any background "the list needs refreshing"
         // signal. Clearing it here keeps a reload deferred while the windows
@@ -698,12 +751,21 @@ impl AppState {
         let source_started = Instant::now();
         self.refresh_source_apps();
         let source_apps = source_started.elapsed();
+        self.history_paging.query = Some(self.history_query());
+        let limit = if self.filters.has_keyword() { self.history_paging.limit.min(self.query_limit()) } else { self.history_paging.limit };
         let result = if self.filters.has_keyword() {
-            self.load_keyword_filtered_items(&self.filters)
+            self.load_keyword_filtered_items(&self.filters).map(|items| {
+                self.history_paging.more = items.len() >= limit && limit < self.query_limit();
+                items
+            })
         } else {
-            self.db
-                .load_filtered_list_with_tags(&self.filters, self.query_limit(), self.order_by())
+            self.history_page(limit, 0).map(|(items, offset, more)| {
+                self.history_paging.offset = offset;
+                self.history_paging.more = more;
+                items
+            })
         };
+        self.history_paging.data_revision = self.db.data_revision().ok();
 
         let keyword_filtered = self.filters.has_keyword();
 
@@ -725,7 +787,10 @@ impl AppState {
                 }
                 self.items = items;
             }
-            Err(e) => log::error!("Failed to reload items: {e}"),
+            Err(e) => {
+                self.history_paging.more = false;
+                log::error!("Failed to reload items: {e}");
+            }
         }
         let titlebar_started = Instant::now();
         self.refresh_titlebar_filter_availability();
@@ -738,9 +803,7 @@ impl AppState {
         // (a cost every keyword keystroke used to pay, because an active
         // keyword always ends the "shared page" mode).
         let quick_started = Instant::now();
-        let quick_page_skipped = if self.quick_items_share_main_list() {
-            false
-        } else if self.quick_window_visible {
+        let quick_page_skipped = if self.quick_window_visible {
             self.quick_items = self.load_quick_items();
             false
         } else {
@@ -763,45 +826,11 @@ impl AppState {
         }
     }
 
-    /// Whether the quick popup keeps its own filter state.
-    ///
-    /// Off by default, i.e. the popup follows the main window unless the user
-    /// asks for the two to be separate.
-    pub fn quick_filters_independent(&self) -> bool {
-        !self.settings.quick_window_sync_filters
-    }
+    /// Independent favorites-panel filters.
 
-    /// Whether the popup can simply render the main list.
-    ///
-    /// It can while the two windows describe the same page. A keyword and 「仅热键」
-    /// are set in the main window alone — the popup shows no control for them, so
-    /// inheriting them would filter its list with nothing on screen to explain or
-    /// clear it. The popup builds its own page out of the visible dimensions then.
-    fn quick_items_share_main_list(&self) -> bool {
-        !self.quick_filters_independent()
-            && self.quick_keyword.trim().is_empty()
-            && !self.filters.has_keyword()
-            && !self.filters.is_hotkeys_active()
-    }
-
-    /// The filter state the quick popup renders: the main list's own while the
-    /// two are synced, and the popup's separate copy otherwise.
-    pub fn quick_filters(&self) -> &ClipboardFilters {
-        if self.quick_filters_independent() {
-            &self.quick_filters
-        } else {
-            &self.filters
-        }
-    }
-
-    /// The items the quick popup renders: its own filtered page, or the main
-    /// list while that one already is the page the popup should show.
+    /// The favorites panel’s filtered items.
     pub fn quick_items(&self) -> &[ClipboardItem] {
-        if self.quick_items_share_main_list() {
-            &self.items
-        } else {
-            &self.quick_items
-        }
+        &self.quick_items
     }
 
     /// Refresh what the quick popup shows when it comes up.
@@ -811,37 +840,106 @@ impl AppState {
     /// edit — so this is the safety net for anything that reached the database
     /// without going through the main list.
     pub fn reload_quick_items(&mut self) {
-        if !self.quick_items_share_main_list() {
-            self.refresh_source_apps();
+        self.quick_items = self.load_quick_items();
+    }
+
+    pub fn import_favorites(
+        &mut self,
+        items: Vec<crate::core::types::ClipboardItem>,
+    ) -> Result<usize, String> {
+        let mut count = 0;
+        for mut item in items {
+            crate::services::favorites::classify_bookmark(&mut item);
+            let existing = self
+                .db
+                .get_by_hash(item.content_hash)
+                .map_err(|error| error.to_string())?;
+            if existing.is_none() || item.meta_type == "path" {
+                self.db.upsert(&item).map_err(|error| error.to_string())?;
+            }
+            let saved = self
+                .db
+                .get_by_hash(item.content_hash)
+                .map_err(|error| error.to_string())?
+                .ok_or("收藏保存失败")?;
+            if saved.note.is_empty() && !item.note.is_empty() {
+                self.db
+                    .update_note(saved.id, &item.note)
+                    .map_err(|error| error.to_string())?;
+            }
+            let mut rich = RichData::from_json(&saved.rich_data);
+            let incoming = RichData::from_json(&item.rich_data);
+            if rich.page_title.as_deref().is_none_or(str::is_empty) && incoming.page_title.is_some()
+            {
+                rich.page_title = incoming.page_title;
+                self.db
+                    .update_rich_data(saved.id, &rich.to_json())
+                    .map_err(|error| error.to_string())?;
+            }
+            self.db
+                .set_favorite(saved.id, true)
+                .map_err(|error| error.to_string())?;
+            self.db
+                .remove_unfavorite(item.content_hash)
+                .map_err(|error| error.to_string())?;
+            self.db
+                .remove_item_tombstone(item.content_hash)
+                .map_err(|error| error.to_string())?;
+            if item.meta_type == "link" {
+                crate::services::url_assets::spawn_favorite_metadata(
+                    item.full_text.clone(),
+                    item.content_hash,
+                    self.settings.db_path.clone(),
+                    self.needs_reload.clone(),
+                    self.sync_dirty.clone(),
+                );
+            }
+            count += 1;
         }
-        if self.quick_items_share_main_list() {
-            self.reload_items();
-        } else {
-            self.quick_items = self.load_quick_items();
-        }
+        self.sync_dirty
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reload_items();
+        self.reload_quick_items();
+        Ok(count)
     }
 
     /// The popup's own filtered page.
     ///
     /// The popup has its own keyword and no hotkeys-only control. Keyword
-    /// searches use the same full-content paginated query as the main list.
+    /// searches check full content before sorting all matching favorites.
     fn load_quick_items(&self) -> Vec<ClipboardItem> {
-        let mut filters = self.quick_filters().clone();
-        filters.set_keyword(&self.quick_keyword);
+        let mut filters = ClipboardFilters::default();
+        if !filters.is_favorites_active() {
+            filters.toggle_favorites_only();
+        }
         filters.clear_hotkeys_only();
-        let result = if filters.has_keyword() {
-            self.load_keyword_filtered_items(&filters)
+        let terms = crate::core::search::normalize_terms(
+            &crate::core::search::split_keyword_terms(&self.quick_keyword),
+        );
+        filters.set_keyword("");
+        // Sort the entire favorites set before presenting a page, including
+        // matches beyond the ordinary history limit.
+        let result = if terms.is_empty() {
+            self.db.load_filtered_list(&filters, i32::MAX as usize, "updated_at")
         } else {
-            self.db
-                .load_filtered_list_with_tags(&filters, self.query_limit(), self.order_by())
+            self.db.load_filtered(&filters, i32::MAX as usize, "updated_at")
         };
         match result {
             Ok(mut items) => {
+                items.retain(|item| item_matches_normalized_terms(item, &terms));
+                sort_favorites(
+                    &mut items,
+                    self.settings.favorites_sort,
+                    &self.settings.favorites_order,
+                );
                 if self.settings.filter_foreign_paths {
                     items.retain(|item| {
                         item.meta_type != "path"
                             || crate::core::types::path_is_native(&item.full_text)
                     });
+                }
+                for item in &mut items {
+                    shrink_item_for_list(item);
                 }
                 items
             }
@@ -852,95 +950,56 @@ impl AppState {
         }
     }
 
+    pub fn set_favorites_sort(&mut self, sort: crate::core::settings::FavoritesSort) {
+        self.settings.favorites_sort = sort;
+        self.settings.save();
+        self.quick_items = self.load_quick_items();
+    }
+
+    pub fn reorder_favorite(&mut self, source_id: i64, target_id: i64, after: bool) {
+        let mut filters = ClipboardFilters::favorites();
+        filters.set_keyword("");
+        let Ok(mut items) = self
+            .db
+            .load_filtered(&filters, i32::MAX as usize, "updated_at")
+        else {
+            return;
+        };
+        sort_favorites(
+            &mut items,
+            self.settings.favorites_sort,
+            &self.settings.favorites_order,
+        );
+        let Some(source) = items.iter().position(|item| item.id == source_id) else {
+            return;
+        };
+        let Some(target) = items.iter().position(|item| item.id == target_id) else {
+            return;
+        };
+        if !crate::core::reorder::move_relative(&mut items, source, target, after) {
+            return;
+        }
+        self.settings.favorites_order = items
+            .iter()
+            .map(|item| item.content_hash.to_string())
+            .collect();
+        self.settings.favorites_sort = crate::core::settings::FavoritesSort::Manual;
+        self.settings.save();
+        self.quick_items = self.load_quick_items();
+    }
+
     /// Update the popup query independently of the main search box.
     pub fn set_quick_keyword(&mut self, keyword: &str) {
         if self.quick_keyword == keyword {
             return;
         }
         self.quick_keyword = keyword.to_string();
-        if !self.quick_items_share_main_list() {
-            self.quick_items = self.load_quick_items();
-        }
-    }
-
-    /// Refresh after the popup toggled one of its filters (type, favorites,
-    /// tag). While the filters are shared that change is the main list's too, so
-    /// the main list is recomputed; while they are separate only the popup's own
-    /// page is, and the main list is left alone.
-    fn after_quick_filter_change(&mut self) {
-        if self.quick_filters_independent() {
-            self.quick_items = self.load_quick_items();
-        } else {
-            self.selected_ids.clear();
-            self.reload_items();
-        }
+        self.quick_items = self.load_quick_items();
     }
 
     /// Toggle a content-type filter from the quick popup.
-    pub fn quick_toggle_type_filter(&mut self, type_name: &str) {
-        self.quick_filters_mut().toggle_type(type_name);
-        self.after_quick_filter_change();
-    }
-
-    pub fn quick_set_source_app_filter(&mut self, name: Option<&str>) {
-        self.quick_filters_mut().set_source_app(name);
-        self.after_quick_filter_change();
-    }
-
-    pub fn reset_quick_source_filter_for_show(&mut self) {
-        if self.settings.reset_source_filter_on_show {
-            self.quick_filters_mut().clear_source_apps();
-        }
-    }
-
-    /// Toggle the favorites filter from the quick popup.
-    pub fn quick_toggle_favorites_filter(&mut self) {
-        self.quick_filters_mut().toggle_favorites_only();
-        self.after_quick_filter_change();
-    }
-
-    /// Toggle a tag filter from the quick popup.
-    pub fn quick_toggle_tag_filter(&mut self, tag_id: i64) {
-        self.quick_filters_mut().toggle_tag(tag_id);
-        self.after_quick_filter_change();
-    }
 
     /// The filter state the quick popup's own toggles write to.
-    fn quick_filters_mut(&mut self) -> &mut ClipboardFilters {
-        if self.quick_filters_independent() {
-            &mut self.quick_filters
-        } else {
-            &mut self.filters
-        }
-    }
-
-    /// Turn 「同步筛选状态」 on or off.
-    ///
-    /// Turning it off hands the popup whatever the main list shows right now, so
-    /// the popup keeps showing the same clips and only diverges from there on.
-    /// Turning it back on makes the popup follow the main list again, leaving
-    /// the popup's own copy aside until the user asks for it once more.
-    pub fn set_quick_window_sync_filters(&mut self, sync: bool) {
-        if self.settings.quick_window_sync_filters == sync {
-            return;
-        }
-        self.settings.quick_window_sync_filters = sync;
-        self.settings.save();
-        if !self.quick_filters_independent() {
-            // An active query still needs its own page with the newly shared filters.
-            if !self.quick_items_share_main_list() {
-                self.quick_items = self.load_quick_items();
-            }
-            return;
-        }
-        // The popup's copy carries only what it can show and toggle: a keyword or
-        // 「仅热键」 has no control in that window, so it stays behind.
-        let mut seeded = self.filters.clone();
-        seeded.set_keyword("");
-        seeded.clear_hotkeys_only();
-        self.quick_filters = seeded;
-        self.quick_items = self.load_quick_items();
-    }
 
     /// Drop a content-type filter in both windows.
     ///
@@ -948,10 +1007,7 @@ impl AppState {
     /// either window filtering by a chip that is no longer reachable.
     pub fn deactivate_type_filter(&mut self, type_name: &str) {
         if self.filters.is_type_active(type_name) {
-            self.filters.toggle_type(type_name);
-        }
-        if self.quick_filters.is_type_active(type_name) {
-            self.quick_filters.toggle_type(type_name);
+            self.filters.remove_type(type_name);
         }
         self.selected_ids.clear();
         self.reload_items();
@@ -968,10 +1024,6 @@ impl AppState {
         self.clear_data_include_favorites
     }
 
-    pub fn clear_data_include_tagged(&self) -> bool {
-        self.clear_data_include_tagged
-    }
-
     pub fn clear_data_include_noted(&self) -> bool {
         self.clear_data_include_noted
     }
@@ -981,10 +1033,10 @@ impl AppState {
         self.clear_data_deletable_count
     }
 
-    /// Reset the "clear data" selection to its defaults (favorites, tagged
+    /// Reset the "clear data" selection to its defaults (favorites
     /// items, and noted items all retained) and refresh the reported count.
     pub fn reset_clear_data_selection(&mut self) {
-        self.set_clear_data_selection(false, false, false);
+        self.set_clear_data_selection(false, false);
     }
 
     /// Store the "clear data" selection and refresh the count it reports.
@@ -992,14 +1044,8 @@ impl AppState {
     /// Kept out of `refresh_titlebar_filter_availability` on purpose: that runs
     /// on every `reload_items()`, and counting the selection scans
     /// `clipboard_items` with a per-row tag lookup.
-    pub fn set_clear_data_selection(
-        &mut self,
-        include_favorites: bool,
-        include_tagged: bool,
-        include_noted: bool,
-    ) {
+    pub fn set_clear_data_selection(&mut self, include_favorites: bool, include_noted: bool) {
         self.clear_data_include_favorites = include_favorites;
-        self.clear_data_include_tagged = include_tagged;
         self.clear_data_include_noted = include_noted;
         self.refresh_clear_data_deletable_count();
     }
@@ -1007,7 +1053,6 @@ impl AppState {
     fn refresh_clear_data_deletable_count(&mut self) {
         match self.db.count_clearable_history(
             self.clear_data_include_favorites,
-            self.clear_data_include_tagged,
             self.clear_data_include_noted,
         ) {
             Ok(count) => self.clear_data_deletable_count = count,
@@ -1023,7 +1068,7 @@ impl AppState {
         if keywords.is_empty() {
             return self
                 .db
-                .load_filtered_with_tags(filters, self.query_limit(), self.order_by());
+                .load_filtered(filters, self.query_limit(), self.order_by());
         }
         // Normalize once per search: the per-row matcher then reuses these
         // terms for every candidate instead of re-trimming and re-lowercasing
@@ -1034,8 +1079,8 @@ impl AppState {
             return Ok(Vec::new());
         }
 
-        let result_limit = self.query_limit();
-        let scan_limit = result_limit
+        let result_limit = self.history_paging.limit.min(self.query_limit());
+        let scan_limit = self.query_limit()
             .saturating_mul(KEYWORD_SEARCH_SCAN_MULTIPLIER)
             .clamp(KEYWORD_SEARCH_MIN_SCAN_LIMIT, KEYWORD_SEARCH_MAX_SCAN_LIMIT);
 
@@ -1125,15 +1170,11 @@ impl AppState {
         page_limit: usize,
         offset: usize,
     ) -> rusqlite::Result<KeywordPage> {
-        let mut page =
-            self.db
-                .load_filtered_page_with_tags(filters, page_limit, offset, self.order_by())?;
+        let mut page = self
+            .db
+            .load_filtered_page(filters, page_limit, offset, self.order_by())?;
         let exhausted = page.is_empty();
-        if self.settings.filter_foreign_paths {
-            page.retain(|item| {
-                item.meta_type != "path" || crate::core::types::path_is_native(&item.full_text)
-            });
-        }
+        page.retain(|item| self.history_item_allowed(item));
         page.retain(|item| item_matches_normalized_terms(item, terms));
         for item in &mut page {
             shrink_item_for_list(item);
@@ -1144,9 +1185,20 @@ impl AppState {
         })
     }
 
-    /// Clear all items from memory to free resources while window is hidden.
-    /// Both lists are reloaded from DB on the next reload — `reload_items()` and
-    /// `reload_quick_items()` respectively.
+    /// Hidden panels do not retain history rows or source-app display data.
+    pub fn set_main_window_visible(&mut self, visible: bool) {
+        self.main_window_visible = visible;
+        if !visible {
+            self.reset_history_paging();
+            self.items = Vec::new();
+            if !self.quick_window_visible {
+                self.source_app_names = Vec::new();
+                self.source_app_icons = Default::default();
+            }
+        }
+    }
+
+    /// Drop both panel lists; opening either panel rebuilds its own results.
     pub fn clear_items(&mut self) {
         self.items.clear();
         self.items.shrink_to_fit();
@@ -1230,7 +1282,7 @@ impl AppState {
         if !self.settings.show_source_app {
             self.settings.source_app_filter_enabled = false;
             self.filters.clear_source_apps();
-            self.quick_filters.clear_source_apps();
+
             self.selected_ids.clear();
         }
         self.settings.save();
@@ -1240,16 +1292,9 @@ impl AppState {
     pub fn toggle_source_app_filter_enabled(&mut self) {
         self.settings.source_app_filter_enabled = !self.settings.source_app_filter_enabled;
         self.filters.clear_source_apps();
-        self.quick_filters.clear_source_apps();
+
         self.selected_ids.clear();
         self.settings.save();
-        self.reload_items();
-    }
-
-    /// Toggle favorites-only filter and reload visible items.
-    pub fn toggle_favorites_filter(&mut self) {
-        self.filters.toggle_favorites_only();
-        self.selected_ids.clear();
         self.reload_items();
     }
 
@@ -1258,116 +1303,6 @@ impl AppState {
         self.filters.toggle_hotkeys_only();
         self.selected_ids.clear();
         self.reload_items();
-    }
-
-    /// Record whether the Alt modifier is currently held down.
-    ///
-    /// Drives the floating shortcut badges (titlebar favorites button shows
-    /// `D`, type filter buttons show their positional digit) and gates the
-    /// Alt+key shortcuts in the root view. Persisting the pressed state in
-    /// the app state (instead of a render-local variable) lets child views
-    /// re-render consistently when the modifier changes.
-    ///
-    /// This is the forced/reset entry point (hide, turning the feature off,
-    /// tests); live keyboard observations go through [`Self::observe_alt`].
-    pub fn set_alt_pressed(&mut self, pressed: bool) {
-        if !pressed {
-            // A stale gate must not survive a hide/reset: the next show decides
-            // afresh whether the summoning gesture left Alt held.
-            self.alt_hint_gated = false;
-        }
-        self.alt_pressed = pressed;
-    }
-
-    /// Feed an observed Alt state into the hint badges.
-    ///
-    /// While [`Self::alt_hint_gated`] is set, a held Alt is ignored: it is
-    /// still the key that summoned the panel. Observing the release clears the
-    /// gate, so the next press is honoured. Returns whether the *visible* hint
-    /// state changed (the gate itself flips without needing a repaint).
-    pub fn observe_alt(&mut self, down: bool) -> bool {
-        if down {
-            if self.alt_hint_gated {
-                return false;
-            }
-        } else {
-            self.alt_hint_gated = false;
-        }
-        if self.alt_pressed == down {
-            return false;
-        }
-        self.alt_pressed = down;
-        true
-    }
-
-    /// Hide the hints and keep them hidden until Alt is released once.
-    ///
-    /// Used when the panel gains focus while Alt is already down — the
-    /// summoning Alt+key gesture. Returns whether the visible hint state
-    /// changed.
-    pub fn arm_alt_hint_gate(&mut self) -> bool {
-        self.alt_hint_gated = true;
-        std::mem::take(&mut self.alt_pressed)
-    }
-
-    /// Toggle a tag filter and reload visible items.
-    pub fn toggle_tag_filter(&mut self, tag_id: i64) {
-        self.filters.toggle_tag(tag_id);
-        self.selected_ids.clear();
-        self.reload_items();
-    }
-
-    /// Clear tag filters and reload visible items.
-    pub fn clear_tag_filters(&mut self) {
-        self.filters.clear_tag_filters();
-        self.selected_ids.clear();
-        self.reload_items();
-    }
-
-    /// Toggle tag matching mode and reload visible items.
-    pub fn toggle_tag_match_mode(&mut self) {
-        self.filters.toggle_tag_mode();
-        self.selected_ids.clear();
-        self.reload_items();
-    }
-
-    /// Toggle whether a tag is pinned in the side tag bar, then persist settings.
-    pub fn toggle_pinned_tag(&mut self, tag_id: i64) {
-        if let Some(pos) = self
-            .settings
-            .pinned_tag_ids
-            .iter()
-            .position(|&id| id == tag_id)
-        {
-            self.settings.pinned_tag_ids.remove(pos);
-        } else {
-            self.settings.pinned_tag_ids.push(tag_id);
-        }
-        self.settings.save();
-    }
-
-    /// Reload tags from database.
-    pub fn reload_tags(&mut self) {
-        match self.db.get_all_tags() {
-            Ok(mut tags) => {
-                sort_tags(&mut tags, &self.settings.tag_order);
-                self.tags = tags;
-            }
-            Err(e) => log::error!("Failed to reload tags: {e}"),
-        }
-    }
-
-    /// Move within the full list even when the UI shows only search matches
-    /// or sidebar tags. Unmoved tags keep their relative order.
-    pub fn reorder_tag(&mut self, source_id: i64, target_id: i64, after: bool) {
-        let source = self.tags.iter().position(|tag| tag.id == source_id);
-        let target = self.tags.iter().position(|tag| tag.id == target_id);
-        if let (Some(source), Some(target)) = (source, target) {
-            if crate::core::reorder::move_relative(&mut self.tags, source, target, after) {
-                self.settings.tag_order = self.tags.iter().map(|tag| tag.uid.clone()).collect();
-                self.settings.save();
-            }
-        }
     }
 
     pub fn reorder_type_filter(&mut self, source_key: &str, target_key: &str, after: bool) {
@@ -1397,100 +1332,8 @@ impl AppState {
         self.selected_ids.clear();
     }
 
-    /// Start editing a tag (opens TagEditPanel overlay).
-    pub fn start_edit_tag(&mut self, id: i64, name: &str, color: &str) {
-        self.editing_tag_id = id;
-        self.editing_tag_name = name.to_string();
-        self.editing_tag_color = color.to_string();
-    }
-
-    /// Cancel tag editing.
-    pub fn cancel_edit_tag(&mut self) {
-        self.editing_tag_id = -1;
-        self.editing_tag_name.clear();
-    }
-
-    /// Update the preview color during tag editing (no save).
-    pub fn set_edit_tag_color(&mut self, color: &str) {
-        self.editing_tag_color = color.to_string();
-    }
-
-    /// Create a new tag with round-robin color from presets.
-    pub fn create_tag(&mut self, name: &str) {
-        let count = self.tags.len();
-        let color = next_tag_color(count);
-        match self.db.create_tag(name, color) {
-            Ok(_) => {
-                self.sync_dirty.store(true, Ordering::SeqCst);
-                self.reload_tags();
-            }
-            Err(e) => log::error!("Failed to create tag: {e}"),
-        }
-    }
-
-    /// Delete a tag by id. Returns `true` on success so the UI can close its
-    /// confirmation dialog only after the deletion actually happened.
-    pub fn delete_tag(&mut self, tag_id: i64) -> bool {
-        let tag = match self.db.get_tag_by_id(tag_id) {
-            Ok(tag) => tag,
-            Err(e) => {
-                log::error!("Failed to load tag before deletion: {e}");
-                None
-            }
-        };
-        match self.db.delete_tag(tag_id) {
-            Ok(_) => {
-                if let Some(tag) = tag {
-                    self.settings.tag_order.retain(|uid| uid != &tag.uid);
-                    let now = chrono::Utc::now().to_rfc3339();
-                    let device = crate::services::backends::local_folder::hostname();
-                    if let Err(e) = self
-                        .db
-                        .record_tag_deletion(&tag.uid, &tag.name, &now, &device)
-                    {
-                        log::error!("Failed to record tag deletion: {e}");
-                    }
-                }
-                self.sync_dirty.store(true, Ordering::SeqCst);
-                self.filters.tag_ids.retain(|&id| id != tag_id);
-                self.quick_filters.tag_ids.retain(|&id| id != tag_id);
-                // Remove any stale pinned sidebar entry for the deleted tag.
-                self.settings.pinned_tag_ids.retain(|&id| id != tag_id);
-                self.settings.save();
-                self.reload_tags();
-                self.reload_items();
-                true
-            }
-            Err(e) => {
-                log::error!("Failed to delete tag: {e}");
-                false
-            }
-        }
-    }
-
-    /// Update tag name and color.
-    pub fn update_tag(&mut self, tag_id: i64, name: &str, color: &str) {
-        match self.db.update_tag(tag_id, name, color) {
-            Ok(_) => {
-                self.sync_dirty.store(true, Ordering::SeqCst);
-                self.cancel_edit_tag();
-                self.reload_tags();
-                // Incremental update: update tag name/color on all items
-                // in-place so clipboard cards show the new values immediately
-                // without reloading from DB (which would reorder by updated_at).
-                for item in &mut self.items {
-                    if let Some(tag) = item.tags.iter_mut().find(|t| t.id == tag_id) {
-                        tag.name = name.to_string();
-                        tag.color = color.to_string();
-                    }
-                }
-            }
-            Err(e) => log::error!("Failed to update tag: {e}"),
-        }
-    }
-
     pub fn start_edit_item(&mut self, id: i64) -> bool {
-        match self.db.get_by_id_with_tags(id) {
+        match self.db.get_by_id(id) {
             Ok(Some(item)) => {
                 self.editing_item_id = id;
                 self.editing_item = Some(item);
@@ -1596,7 +1439,7 @@ impl AppState {
             source_app_name: source.app_name,
             source_app_icon: source.icon_base64,
             size: text.chars().count() as i64,
-            tags: Vec::new(),
+            transfer_badges: Vec::new(),
             meta_type: meta_type.to_string(),
             custom_hotkey: String::new(),
             custom_hotkey_format: String::new(),
@@ -1625,6 +1468,7 @@ impl AppState {
         let mark_sync_dirty = self.should_mark_sync_dirty(sync_scope);
         if mark_sync_dirty {
             self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
         }
         // Same feedback a capture gives: the entry reached the history.
         if self.settings.copy_sound_enabled {
@@ -1711,6 +1555,7 @@ impl AppState {
             Ok(true) => {
                 if mark_dirty {
                     self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
                 }
                 // Incremental update: preserve scroll position (consistent with
                 // update_note / toggle_favorite). The item keeps its current
@@ -1729,6 +1574,9 @@ impl AppState {
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
                     std::hash::Hash::hash(&text, &mut hasher);
                     item.content_hash = std::hash::Hasher::finish(&hasher);
+                }
+                if self.quick_window_visible {
+                    self.reload_quick_items();
                 }
                 true
             }
@@ -1842,6 +1690,7 @@ impl AppState {
             Ok(_) => {
                 if mark_dirty {
                     self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
                 }
                 self.record_usage_in_memory(&ids, &now);
             }
@@ -1901,140 +1750,6 @@ impl AppState {
     pub(crate) fn clear_usage_sync_request(&mut self) {
         self.last_usage_touched_ids.clear();
         self.usage_sync_requires_full_reload = false;
-    }
-
-    pub fn toggle_item_tag(&mut self, item_id: i64, tag_id: i64) {
-        let item = match self.items.iter().find(|item| item.id == item_id) {
-            Some(item) => item,
-            None => return,
-        };
-        let mark_dirty = self.should_mark_sync_dirty(item);
-        let has_tag = item.tags.iter().any(|tag| tag.id == tag_id);
-        let result = if has_tag {
-            self.db.remove_item_tag(item_id, tag_id)
-        } else {
-            self.db.add_item_tag(item_id, tag_id)
-        };
-        if let Err(e) = result {
-            log::error!("toggle_item_tag({item_id}, {tag_id}): {e}");
-            return;
-        }
-        if mark_dirty {
-            self.sync_dirty.store(true, Ordering::SeqCst);
-        }
-        // Incremental update: re-fetch tags for the affected item instead of
-        // reloading all items, so scroll position is preserved.
-        if let Ok(Some(updated)) = self.db.get_by_id_with_tags(item_id) {
-            if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
-                item.tags = updated.tags;
-                item.updated_at = updated.updated_at;
-            }
-        }
-        self.refresh_titlebar_filter_availability();
-    }
-
-    pub fn batch_add_tag(&mut self, ids: &[i64], tag_id: i64) {
-        let mark_dirty = ids.iter().any(|&id| {
-            self.items
-                .iter()
-                .find(|it| it.id == id)
-                .is_some_and(|item| self.should_mark_sync_dirty(item))
-        });
-        for &id in ids {
-            if let Err(e) = self.db.add_item_tag(id, tag_id) {
-                log::error!("batch_add_tag({id}, {tag_id}): {e}");
-            }
-        }
-        if mark_dirty {
-            self.sync_dirty.store(true, Ordering::SeqCst);
-        }
-        // Incremental update: re-fetch tags for affected items (preserve scroll position)
-        for &id in ids {
-            if let Ok(Some(updated)) = self.db.get_by_id_with_tags(id) {
-                if let Some(item) = self.items.iter_mut().find(|it| it.id == id) {
-                    item.tags = updated.tags;
-                    item.updated_at = updated.updated_at;
-                }
-            }
-        }
-        self.refresh_titlebar_filter_availability();
-    }
-
-    pub fn batch_remove_tag(&mut self, ids: &[i64], tag_id: i64) {
-        let mark_dirty = ids.iter().any(|&id| {
-            self.items
-                .iter()
-                .find(|it| it.id == id)
-                .is_some_and(|item| self.should_mark_sync_dirty(item))
-        });
-        for &id in ids {
-            if let Err(e) = self.db.remove_item_tag(id, tag_id) {
-                log::error!("batch_remove_tag({id}, {tag_id}): {e}");
-            }
-        }
-        if mark_dirty {
-            self.sync_dirty.store(true, Ordering::SeqCst);
-        }
-        // Incremental update: re-fetch tags for affected items (preserve scroll position)
-        for &id in ids {
-            if let Ok(Some(updated)) = self.db.get_by_id_with_tags(id) {
-                if let Some(item) = self.items.iter_mut().find(|it| it.id == id) {
-                    item.tags = updated.tags;
-                    item.updated_at = updated.updated_at;
-                }
-            }
-        }
-        self.refresh_titlebar_filter_availability();
-    }
-
-    pub fn clear_item_tags(&mut self, item_id: i64) {
-        let mark_dirty = self
-            .items
-            .iter()
-            .find(|it| it.id == item_id)
-            .is_some_and(|item| self.should_mark_sync_dirty(item));
-        if let Err(e) = self.db.clear_item_tags(item_id) {
-            log::error!("clear_item_tags({item_id}): {e}");
-            return;
-        }
-        if mark_dirty {
-            self.sync_dirty.store(true, Ordering::SeqCst);
-        }
-        // Incremental update: re-fetch tags for the affected item (preserve scroll position)
-        if let Ok(Some(updated)) = self.db.get_by_id_with_tags(item_id) {
-            if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
-                item.tags = updated.tags;
-                item.updated_at = updated.updated_at;
-            }
-        }
-        self.refresh_titlebar_filter_availability();
-    }
-
-    pub fn clear_tags_for_items(&mut self, ids: &[i64]) {
-        let mark_dirty = ids.iter().any(|&id| {
-            self.items
-                .iter()
-                .find(|it| it.id == id)
-                .is_some_and(|item| self.should_mark_sync_dirty(item))
-        });
-        for &id in ids {
-            if let Err(e) = self.db.clear_item_tags(id) {
-                log::error!("clear_tags_for_items({id}): {e}");
-            }
-        }
-        if mark_dirty {
-            self.sync_dirty.store(true, Ordering::SeqCst);
-        }
-        // Incremental update: re-fetch tags for affected items (preserve scroll position)
-        for &id in ids {
-            if let Ok(Some(updated)) = self.db.get_by_id_with_tags(id) {
-                if let Some(item) = self.items.iter_mut().find(|it| it.id == id) {
-                    item.tags = updated.tags;
-                    item.updated_at = updated.updated_at;
-                }
-            }
-        }
-        self.refresh_titlebar_filter_availability();
     }
 
     fn order_by(&self) -> &'static str {
@@ -2137,6 +1852,40 @@ impl AppState {
         restore_paste_target();
         let shortcuts = std::sync::Arc::new(self.settings.paste_shortcuts.clone());
         paste_after_delay(shortcuts);
+    }
+
+    pub fn open_favorite_target(&self, id: i64) {
+        let Ok(Some(item)) = self.db.get_by_id(id) else {
+            return;
+        };
+        let targets = if item.meta_type == "link" {
+            let value = item.full_text.trim();
+            vec![
+                if value.starts_with("https://") || value.starts_with("http://") {
+                    value.to_string()
+                } else {
+                    format!("https://{value}")
+                },
+            ]
+        } else if item.content_type == ContentType::File {
+            FileData::from_json(&item.file_data)
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect()
+        } else if item.meta_type == "path" {
+            vec![item.full_text.clone()]
+        } else {
+            return;
+        };
+        let link = item.meta_type == "link";
+        std::thread::spawn(move || {
+            for target in targets {
+                if link || std::path::Path::new(&target).exists() {
+                    open_system_target(&target);
+                }
+            }
+        });
     }
 
     pub fn open_item_location(&self, id: i64) {
@@ -2310,6 +2059,9 @@ impl AppState {
             return None;
         }
 
+        #[cfg(target_os = "windows")]
+        crate::services::poll_loop::watch_editor_directory(&directory);
+        crate::services::poll_loop::wake();
         let (seen_len, seen_modified) = file_stamp(&path).unwrap_or((0, None));
         self.external_editor_targets
             .retain(|target| target.item_id != item.id);
@@ -2333,6 +2085,11 @@ impl AppState {
     /// Called from the WindowManager poll loop: one stat per mirrored file per
     /// tick, and a read only when the file's length or mtime moved. Returns
     /// true when an entry changed, so the caller can refresh the list.
+    #[cfg(not(target_os = "windows"))]
+    pub fn has_external_editor_targets(&self) -> bool {
+        !self.external_editor_targets.is_empty()
+    }
+
     pub fn poll_external_editor_edits(&mut self) -> bool {
         if self.external_editor_targets.is_empty() {
             return false;
@@ -2613,6 +2370,7 @@ impl AppState {
             let dirty = self.should_mark_sync_dirty(&entry);
             if dirty {
                 self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
             }
             crate::services::url_assets::spawn_link_metadata(
                 &entry,
@@ -2644,7 +2402,7 @@ impl AppState {
             // (DDE/COM) and deadlock if called from the GPUI main thread.
             let url = text;
             std::thread::spawn(move || {
-                crate::services::update::open_releases_page(&url);
+                open_system_target(&url);
             });
             return;
         }
@@ -2673,10 +2431,10 @@ impl AppState {
         &self,
         item: &ClipboardItem,
         copy_as_plain_text: bool,
-    ) {
+    ) -> bool {
         Self::with_internal_clipboard_write(&self.batch_pasting, &self.skip_next, || {
-            crate::services::clipboard_ops::write_item_to_clipboard(item, copy_as_plain_text);
-        });
+            crate::services::clipboard_ops::write_item_to_clipboard(item, copy_as_plain_text)
+        })
     }
 
     fn write_item_as_plain_text_to_clipboard_internal(&self, item: &ClipboardItem) {
@@ -2691,25 +2449,18 @@ impl AppState {
         })
     }
 
-    /// Paste picker text without inserting an application-generated history entry.
-    pub fn paste_picker_text(&mut self, text: &str, kind: usize) -> bool {
-        if !self.write_text_to_clipboard_internal(text) {
-            self.show_warning_toast(I18nKey::EmojiPasteFailed.text());
-            return false;
-        }
-        let recent = match kind {
-            1 => &mut self.settings.recent_kaomojis,
-            2 => &mut self.settings.recent_symbols,
-            _ => &mut self.settings.recent_emojis,
-        };
-        recent.retain(|value| value != text);
-        recent.insert(0, text.to_string());
-        recent.truncate(32);
-        self.settings.save();
-        crate::platform::paste::restore_paste_target();
-        crate::platform::paste::paste_after_delay(Arc::new(self.settings.paste_shortcuts.clone()));
-        true
+    pub(crate) fn replace_copied_text(&self, original: &str, cleaned: &str) {
+        crate::platform::clipboard::with_clipboard_context(|ctx| {
+            // A newer external copy must not be replaced by a delayed capture.
+            if clipboard_rs::Clipboard::get_text(ctx).is_ok_and(|text| text == original) {
+                Self::with_internal_clipboard_write(&self.batch_pasting, &self.skip_next, || {
+                    clipboard_rs::Clipboard::set_text(ctx, cleaned.to_string()).is_ok()
+                });
+            }
+        });
     }
+
+    /// Paste picker text without inserting an application-generated history entry.
 
     /// Copy a single item to the system clipboard (no paste simulation).
     pub fn copy_item(&mut self, id: i64, copy_as_plain_text: bool) {
@@ -2725,14 +2476,36 @@ impl AppState {
             }
         };
         self.touch_item_usage(&item);
-        self.write_item_to_clipboard_internal(&item, copy_as_plain_text);
+        let mut item = item;
+        if self.settings.remove_blank_lines {
+            crate::core::text_cleanup::remove_blank_lines(&mut item);
+        }
+        if self.write_item_to_clipboard_internal(&item, copy_as_plain_text) {
+            let mut copied = item;
+            copied.created_at = chrono::Utc::now();
+            self.publish_copy_preview(&copied);
+        }
+    }
+
+    pub(crate) fn publish_copy_preview(&mut self, item: &crate::core::types::ClipboardItem) {
+        if self.settings.copy_sound_enabled {
+            crate::services::copy_sound::play_copy_sound(&self.settings.copy_sound_file);
+        }
+        let captured_at = item.created_at.timestamp_micros();
+        if self.continuous_copy.accepts(captured_at) {
+            self.continuous_copy.push(item.clone(), captured_at);
+        }
+        if !self.settings.file_station_ball && !self.continuous_copy.recording {
+            return;
+        }
+        self.copied_previews.push_back(item.copy_preview(256));
+        while self.copied_previews.len() > 32 {
+            self.copied_previews.pop_front();
+        }
     }
 
     /// Paste a single item: write to clipboard, restore focus, simulate Ctrl+V.
     pub fn paste_item(&mut self, id: i64, copy_as_plain_text: bool) {
-        use crate::core::types::ContentType;
-        use crate::platform::paste::{paste_after_delay, restore_paste_target};
-
         let item = match self.db.get_by_id(id) {
             Ok(Some(item)) => item,
             Ok(None) => {
@@ -2745,6 +2518,32 @@ impl AppState {
             }
         };
 
+        self.paste_snapshot(item, copy_as_plain_text);
+    }
+    pub fn paste_next_continuous(&mut self) -> bool {
+        if !self.pending_images.is_empty() {
+            return false;
+        }
+        let Some(item) = self
+            .continuous_copy
+            .next(chrono::Utc::now().timestamp_micros())
+            .cloned()
+        else {
+            return false;
+        };
+        if self.paste_snapshot(item, self.settings.copy_as_plain_text) {
+            self.continuous_copy.advance();
+            true
+        } else {
+            false
+        }
+    }
+    fn paste_snapshot(&mut self, item: ClipboardItem, copy_as_plain_text: bool) -> bool {
+        use crate::platform::paste::{paste_after_delay, restore_paste_target};
+        let mut item = item;
+        if self.settings.remove_blank_lines {
+            crate::core::text_cleanup::remove_blank_lines(&mut item);
+        }
         self.touch_item_usage(&item);
         let is_file = item.content_type == ContentType::File
             || (item.content_type == ContentType::Image && !item.image_path.is_empty());
@@ -2753,12 +2552,15 @@ impl AppState {
         } else {
             item.full_text.clone()
         };
-        self.write_item_to_clipboard_internal(&item, copy_as_plain_text);
+        if !self.write_item_to_clipboard_internal(&item, copy_as_plain_text) {
+            return false;
+        }
 
         if !expected.is_empty() && !is_file {
             let verified = crate::services::clipboard_ops::verify_clipboard_content(&expected, 200);
             if !verified {
-                log::warn!("Clipboard text verification timed out while pasting item {id}");
+                log::warn!("Clipboard verification timed out during paste");
+                return false;
             }
         }
         if is_file {
@@ -2768,6 +2570,7 @@ impl AppState {
         restore_paste_target();
         let shortcuts = std::sync::Arc::new(self.settings.paste_shortcuts.clone());
         paste_after_delay(shortcuts);
+        true
     }
 
     /// Paste an image as bitmap data for apps that do not accept file references.
@@ -2805,6 +2608,7 @@ impl AppState {
             let Some(img_data) = crate::services::clipboard_ops::load_image_bitmap(&image_path)
             else {
                 bitmap_paste_finished.store(true, Ordering::SeqCst);
+                crate::services::poll_loop::wake();
                 return;
             };
 
@@ -2815,6 +2619,7 @@ impl AppState {
             if !wrote {
                 log::warn!("paste_image_as_bitmap: failed to write image for item {item_id}");
                 bitmap_paste_finished.store(true, Ordering::SeqCst);
+                crate::services::poll_loop::wake();
                 return;
             }
 
@@ -2824,6 +2629,7 @@ impl AppState {
             }
 
             bitmap_paste_finished.store(true, Ordering::SeqCst);
+                crate::services::poll_loop::wake();
             restore_paste_target();
             paste_after_delay(shortcuts);
         });
@@ -2927,6 +2733,12 @@ impl AppState {
         let items: Vec<crate::core::types::ClipboardItem> = ids
             .iter()
             .filter_map(|&id| self.db.get_by_id(id).ok().flatten())
+            .map(|mut item| {
+                if self.settings.remove_blank_lines {
+                    crate::core::text_cleanup::remove_blank_lines(&mut item);
+                }
+                item
+            })
             .collect();
 
         // Usage-time update: one transaction + one in-memory reorder for the
@@ -3037,8 +2849,9 @@ impl AppState {
                 })
                 .collect();
             let merged_body = bodies.concat();
-            let merged_html =
-                format!("<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"></head>\n<body>\n{merged_body}\n</body>\n</html>");
+            let merged_html = format!(
+                "<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"></head>\n<body>\n{merged_body}\n</body>\n</html>"
+            );
             let merged_plain = item_texts_for_merge(&items);
 
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -3087,7 +2900,7 @@ impl AppState {
             source_app_name: String::new(),
             source_app_icon: String::new(),
             size: text_size,
-            tags: vec![],
+            transfer_badges: vec![],
             custom_hotkey: String::new(),
             custom_hotkey_format: String::new(),
             existence_observed_at: String::new(),
@@ -3163,6 +2976,7 @@ impl AppState {
             Ok(_) => {
                 if mark_dirty {
                     self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
                 }
                 if let Some(item) = self.items.iter_mut().find(|it| it.id == id) {
                     item.note = note.to_string();
@@ -3230,21 +3044,6 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// Return the id for a latest-item hotkey slot, independent of active UI filters.
-    pub fn latest_hotkey_item_id(&self, slot: usize) -> Option<i64> {
-        let filters = crate::core::filters::ClipboardFilters::default();
-        match self
-            .db
-            .load_filtered(&filters, slot.saturating_add(1), self.order_by())
-        {
-            Ok(items) => items.get(slot).map(|item| item.id),
-            Err(e) => {
-                log::error!("latest_hotkey_item_id({slot}): {e}");
-                None
-            }
-        }
-    }
-
     /// Toggle favorite status for a single item.
     ///
     /// # Tombstones (sync)
@@ -3296,6 +3095,7 @@ impl AppState {
         }
 
         self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
 
         if needs_full_refresh {
             self.reload_items();
@@ -3314,11 +3114,6 @@ impl AppState {
     /// independent filter or keyword search.
     pub fn quick_toggle_item_favorite(&mut self, id: i64) {
         self.toggle_favorite(id);
-        self.reload_items();
-    }
-
-    pub fn quick_delete_item(&mut self, id: i64) {
-        self.delete_item(id);
         self.reload_items();
     }
 
@@ -3353,10 +3148,12 @@ impl AppState {
                     log::error!("record_item_deletion({hash}): {e}");
                 }
                 self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
             }
             // If this item had a custom hotkey, schedule it for unregistration.
             if !item.custom_hotkey.is_empty() {
                 self.pending_hotkey_unregister.push(id);
+                crate::services::poll_loop::wake();
             }
         } else {
             log::warn!("delete_item({id}): item not found");
@@ -3423,6 +3220,7 @@ impl AppState {
         }
 
         self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
     }
 
     /// Batch delete all selected items.
@@ -3449,6 +3247,7 @@ impl AppState {
                         }
                         if !item.custom_hotkey.is_empty() {
                             self.pending_hotkey_unregister.push(id);
+                crate::services::poll_loop::wake();
                         }
                     }
                     Err(e) => log::error!("batch delete_item({id}): {e}"),
@@ -3465,6 +3264,7 @@ impl AppState {
 
         if has_sync_item {
             self.sync_dirty.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
         }
 
         // --- Remove from in-memory items ---
@@ -3750,41 +3550,101 @@ impl AppState {
         command: crate::services::transfer_station::TransferCommand,
     ) {
         self.pending_transfer_commands.push_back(command);
+        crate::services::poll_loop::wake();
         self.transfer_busy = true;
     }
 
+    #[allow(dead_code)] // Retained for the clipboard upload action when it is exposed again.
     pub fn upload_to_transfer_station(&mut self, item_id: i64) {
         if !self.transfer_available() {
             self.toast_message = Some(I18nKey::TransferNoBackend.text().into());
             return;
         }
         let item = match self.db.get_by_id(item_id).ok().flatten() {
-            Some(item) if item.content_type == ContentType::File => item,
+            Some(item) => item,
+            None => {
+                self.toast_message = Some(I18nKey::TransferNotFile.text().into());
+                return;
+            }
+        };
+        if item.content_type == ContentType::File {
+            let file_data = FileData::from_json(&item.file_data);
+            if file_data.is_transfer() || !file_data.remote_hash.is_empty() {
+                self.toast_message = Some(I18nKey::TransferAlreadyUploaded.text().into());
+                return;
+            }
+            if file_data.files.len() != 1 {
+                self.toast_message = Some(I18nKey::TransferSingleFileOnly.text().into());
+                return;
+            }
+            let file = &file_data.files[0];
+            if file.is_dir || !std::path::Path::new(&file.path).is_file() {
+                self.toast_message = Some(I18nKey::TransferInvalidPath.text().into());
+                return;
+            }
+            if !self.pending_transfer_uploads.insert(file.path.clone()) {
+                return;
+            }
+            self.queue_transfer_command(
+                crate::services::transfer_station::TransferCommand::Upload {
+                    source_path: file.path.clone(),
+                    file_name: file.name.clone(),
+                },
+            );
+            return;
+        }
+        let (source_path, file_name) = match item.content_type {
+            ContentType::Image if !item.image_path.is_empty() => {
+                let path = std::path::PathBuf::from(&item.image_path);
+                let extension = path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("png")
+                    .to_owned();
+                (
+                    path,
+                    format!("clipboard-image-{:x}.{extension}", item.content_hash),
+                )
+            }
+            ContentType::Image => {
+                self.toast_message = Some(I18nKey::TransferInvalidPath.text().into());
+                return;
+            }
+            ContentType::PlainText | ContentType::RichText => {
+                let path = crate::core::paths::transfer_cache_dir()
+                    .join(format!("clipboard-text-{}.txt", item.id));
+                if let Some(parent) = path.parent() {
+                    if let Err(error) = std::fs::create_dir_all(parent) {
+                        log::warn!("transfer station: failed to create text cache: {error}");
+                        self.toast_message = Some(I18nKey::TransferInvalidPath.text().into());
+                        return;
+                    }
+                }
+                if let Err(error) = std::fs::write(&path, &item.full_text) {
+                    log::warn!("transfer station: failed to cache clipboard text: {error}");
+                    self.toast_message = Some(I18nKey::TransferInvalidPath.text().into());
+                    return;
+                }
+                (path, format!("clipboard-text-{}.txt", item.id))
+            }
             _ => {
                 self.toast_message = Some(I18nKey::TransferNotFile.text().into());
                 return;
             }
         };
-        let file_data = FileData::from_json(&item.file_data);
-        if file_data.is_transfer() || !file_data.remote_hash.is_empty() {
-            self.toast_message = Some(I18nKey::TransferAlreadyUploaded.text().into());
-            return;
-        }
-        if file_data.files.len() != 1 {
-            self.toast_message = Some(I18nKey::TransferSingleFileOnly.text().into());
-            return;
-        }
-        let file = &file_data.files[0];
-        if file.is_dir || !std::path::Path::new(&file.path).is_file() {
+        if !source_path.is_file() {
             self.toast_message = Some(I18nKey::TransferInvalidPath.text().into());
             return;
         }
-        if !self.pending_transfer_uploads.insert(file.path.clone()) {
+        if !self
+            .pending_transfer_uploads
+            .insert(source_path.to_string_lossy().into_owned())
+        {
             return;
         }
         self.queue_transfer_command(crate::services::transfer_station::TransferCommand::Upload {
-            source_path: file.path.clone(),
-            file_name: file.name.clone(),
+            source_path: source_path.to_string_lossy().into_owned(),
+            file_name,
         });
     }
 
@@ -3890,27 +3750,18 @@ impl AppState {
                     // Determine status tags based on is_local
                     let mut status_tags =
                         if self.pending_transfer_downloads.contains(&re.entry.hash) {
-                            vec![TagInfo {
-                                id: -3,
+                            vec![TransferBadge {
                                 uid: TRANSFER_STATUS_DOWNLOADING_UID.into(),
-                                name: I18nKey::TransferDownloading.text().to_string(),
-                                color: TRANSFER_BLUE.into(),
                                 updated_at: String::new(),
                             }]
                         } else if re.is_local {
-                            vec![TagInfo {
-                                id: -1,
+                            vec![TransferBadge {
                                 uid: TRANSFER_STATUS_LOCAL_UID.into(),
-                                name: I18nKey::TransferLocal.text().to_string(),
-                                color: "#22C55E".to_string(),
                                 updated_at: String::new(),
                             }]
                         } else {
-                            vec![TagInfo {
-                                id: -2,
+                            vec![TransferBadge {
                                 uid: TRANSFER_STATUS_CLOUD_UID.into(),
-                                name: I18nKey::TransferCloud.text().to_string(),
-                                color: TRANSFER_BLUE.into(),
                                 updated_at: String::new(),
                             }]
                         };
@@ -3918,19 +3769,13 @@ impl AppState {
                     // these in-memory virtual items; the remote manifest stays
                     // the single source of truth (no DB persistence).
                     if re.entry.pinned {
-                        status_tags.push(TagInfo {
-                            id: -4,
+                        status_tags.push(TransferBadge {
                             uid: TRANSFER_STATUS_PINNED_UID.into(),
-                            name: I18nKey::TransferKeepForever.text().to_string(),
-                            color: TRANSFER_BLUE.into(),
                             updated_at: String::new(),
                         });
                     }
-                    status_tags.push(TagInfo {
-                        id: -5,
+                    status_tags.push(TransferBadge {
                         uid: TRANSFER_STATUS_RETENTION_UID.into(),
-                        name: String::new(),
-                        color: TRANSFER_BLUE.into(),
                         updated_at: crate::core::transfer_types::effective_expiration(
                             &re.entry,
                             retention_days,
@@ -3964,7 +3809,7 @@ impl AppState {
                         source_app_name: String::new(),
                         source_app_icon: String::new(),
                         size: re.entry.size as i64,
-                        tags: status_tags,
+                        transfer_badges: status_tags,
                         meta_type: "transfer".to_string(),
                         custom_hotkey: String::new(),
                         custom_hotkey_format: String::new(),
@@ -3997,12 +3842,7 @@ fn transfer_item_id(hash: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::db::Database;
-    use crate::core::filters::ClipboardFilters;
-    use crate::core::settings::AppSettings;
-    use crate::core::types::{ClipboardItem, ContentType, RichData};
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     fn make_item(
         id: i64,
@@ -4010,42 +3850,23 @@ mod tests {
         is_favorite: bool,
         full_text: &str,
     ) -> ClipboardItem {
-        ClipboardItem {
-            id,
-            content_type,
-            full_text: full_text.to_string(),
-            content_hash: 0x100 + id as u64,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            image_path: String::new(),
-            image_width: 0,
-            image_height: 0,
-            rich_data: String::new(),
-            file_data: String::new(),
-            is_favorite,
-            note: String::new(),
-            source_app_name: String::new(),
-            source_app_icon: String::new(),
-            size: full_text.len() as i64,
-            tags: Vec::new(),
-            meta_type: String::new(),
-            custom_hotkey: String::new(),
-            custom_hotkey_format: String::new(),
-            existence_observed_at: String::new(),
-        }
+        let mut item = ClipboardItem::new_text(id, full_text, content_type, None, None);
+        item.content_hash = 0x100 + id as u64;
+        item.is_favorite = is_favorite;
+        item.size = full_text.len() as i64;
+        item
     }
 
     fn backend_config(id: &str, enabled: bool) -> crate::core::settings::BackendConfig {
         crate::core::settings::BackendConfig {
-            id: id.to_string(),
+            id: id.to_owned(),
             enabled,
-            backend_type: "local_folder".to_string(),
-            name: "test".to_string(),
+            backend_type: "local_folder".into(),
+            name: "test".into(),
             folder_path: String::new(),
             device_name: String::new(),
             last_sync_at: String::new(),
             last_item_count: 0,
-            last_tag_count: 0,
             sync_interval_secs: None,
             webdav_url: String::new(),
             webdav_root_url: String::new(),
@@ -4054,6 +3875,298 @@ mod tests {
             webdav_password: String::new(),
         }
     }
+
+    fn test_state() -> (AppState, Arc<AtomicBool>) {
+        let settings = AppSettings {
+            db_path: ":memory:".into(),
+            ..Default::default()
+        };
+        let mut state = AppState::new(settings, true);
+        state.db = Database::open(":memory:").unwrap();
+        state.history_paging.batch = state.query_limit();
+        state.reset_history_paging();
+        state.filters = ClipboardFilters::default();
+        let dirty = state.sync_dirty.clone();
+        (state, dirty)
+    }
+
+    fn paged_state() -> AppState {
+        let (mut state, _) = test_state();
+        state.history_paging.batch = HISTORY_PAGE_SIZE;
+        state.reset_history_paging();
+        state
+    }
+
+    #[test]
+    fn history_pages_keep_only_previews_and_leave_full_database_content_intact() {
+        let mut state = paged_state();
+        let text = "x".repeat(32_000);
+        let item = ClipboardItem::new_text(0, &text, ContentType::PlainText, None, None);
+        state.db.upsert(&item).unwrap();
+        state.reload_items();
+        assert_eq!(state.items.len(), 1);
+        assert!(state.items[0].full_text.len() <= LIST_FULL_TEXT_LIMIT);
+        assert_eq!(state.db.get_by_id(state.items[0].id).unwrap().unwrap().full_text, text);
+    }
+
+    #[test]
+    fn history_pages_append_in_order_and_stop_after_partial_last_page() {
+        let mut state = paged_state();
+        for i in 0..137 {
+            insert_item_at_age(&mut state, 1000 + i, false, &format!("row {i}"), i + 1);
+        }
+        state.reload_items();
+        assert_eq!(state.items.len(), 50);
+        let first = state.items.iter().map(|i| i.id).collect::<Vec<_>>();
+        let old_token = state.history_page_token().unwrap();
+        assert!(state.load_more_history(old_token));
+        assert_eq!(state.items.len(), 100);
+        assert_eq!(state.items[..50].iter().map(|i| i.id).collect::<Vec<_>>(), first);
+        assert!(!state.load_more_history(old_token), "stale frame must not append a second page");
+        assert!(state.load_more_history(state.history_page_token().unwrap()));
+        assert_eq!(state.items.len(), 137);
+        assert!(state.history_page_token().is_none());
+        assert_eq!(state.items.iter().map(|i| i.id).collect::<HashSet<_>>().len(), 137);
+        assert_eq!(item_texts(&state), (0..137).map(|i| format!("row {i}")).collect::<Vec<_>>());
+        state.set_main_window_visible(false);
+        assert!(state.items.is_empty());
+        assert!(!state.load_more_history(old_token));
+    }
+
+    #[test]
+    fn history_pages_continue_past_the_old_two_hundred_row_limit() {
+        let mut state = paged_state();
+        state.settings.max_items = 0;
+        for i in 0..251 { insert_item_at_age(&mut state, i + 1, false, &format!("row {i}"), i + 1); }
+        state.reload_items();
+        assert_eq!(state.items.len(), 50);
+        while let Some(token) = state.history_page_token() { state.load_more_history(token); }
+        assert_eq!(state.items.len(), 251);
+        state.set_main_window_visible(false);
+        state.set_main_window_visible(true);
+        state.reload_items();
+        assert_eq!(state.items.len(), 50);
+    }
+
+    #[test]
+    fn history_pages_skip_internal_transfer_batches_in_browsing_and_search() {
+        let mut state = paged_state();
+        for i in 0..70 {
+            let mut item = make_item(i + 1, ContentType::File, false, &format!("needle backing {i}"));
+            item.meta_type = "transfer".into();
+            item.file_data = FileData { files: Vec::new(), transfer: true,
+                remote_hash: format!("{i:064x}") }.to_json();
+            let at = chrono::Utc::now() - chrono::Duration::seconds(i + 1);
+            item.created_at = at; item.updated_at = at;
+            state.db.upsert(&item).unwrap();
+        }
+        for i in 0..65 { insert_item_at_age(&mut state, i + 1000, false, &format!("needle history {i}"), i + 1000); }
+        state.reload_items();
+        assert_eq!(state.visible_items().len(), 50);
+        state.load_more_history(state.history_page_token().unwrap());
+        assert_eq!(state.items.len(), 65);
+        assert!(state.history_page_token().is_none());
+        state.filters.set_keyword("needle");
+        state.reload_items();
+        assert_eq!(state.visible_items().len(), 50);
+        state.load_more_history(state.history_page_token().unwrap());
+        assert_eq!(state.items.len(), 65);
+        assert!(state.items.iter().all(|item| item.content_type != ContentType::File));
+    }
+
+    #[test]
+    fn history_pages_reset_after_filter_change_and_do_not_reuse_old_offsets() {
+        let mut state = paged_state();
+        for i in 0..130 {
+            insert_item_at_age(&mut state, 1000 + i, i % 3 == 0, &format!("row {i}"), i + 1);
+        }
+        state.reload_items();
+        state.load_more_history(state.history_page_token().unwrap());
+        assert_eq!(state.items.len(), 100);
+        let stale = state.history_page_token().unwrap();
+        state.filters.toggle_favorites_only();
+        state.reload_items();
+        assert_eq!(state.items.len(), 44);
+        assert!(state.items.iter().all(|i| i.is_favorite));
+        assert!(!state.load_more_history(stale));
+        state.filters.toggle_favorites_only();
+        state.reload_items();
+        assert_eq!(state.items.len(), 50);
+        state.load_more_history(state.history_page_token().unwrap());
+        state.settings.sort_by_created = !state.settings.sort_by_created;
+        state.reload_items();
+        assert_eq!(state.items.len(), 50);
+    }
+
+    #[test]
+    fn history_pages_keep_full_content_search_and_older_favorites_first() {
+        let mut state = paged_state();
+        for i in 0..120 {
+            insert_item_at_age(&mut state, 1000 + i, false, &format!("needle {i}"), i + 1);
+        }
+        let favorite = insert_item_at_age(&mut state, 9000, true, "needle favorite", 1000);
+        state.settings.search_favorites_first = true;
+        state.filters.set_keyword("needle");
+        state.reload_items();
+        assert_eq!(state.items.len(), 50);
+        assert_eq!(state.items[0].id, favorite);
+        let prefix = state.items.iter().map(|i| i.id).collect::<Vec<_>>();
+        while let Some(token) = state.history_page_token() { state.load_more_history(token); }
+        assert_eq!(state.items.len(), 121);
+        assert_eq!(state.items[..50].iter().map(|i| i.id).collect::<Vec<_>>(), prefix);
+        assert_eq!(state.items.iter().map(|i| i.id).collect::<HashSet<_>>().len(), 121);
+    }
+
+    #[test]
+    fn history_pages_rebase_after_same_connection_and_background_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let settings = AppSettings { db_path: path.to_string_lossy().into_owned(), ..Default::default() };
+        let mut state = AppState::new(settings, true);
+        for i in 0..130 { insert_item_at_age(&mut state, i + 1, false, &format!("row {i}"), i + 1); }
+        state.reload_items();
+        let external = Database::open(path.to_str().unwrap()).unwrap();
+        let item = ClipboardItem::new_text(0, "new external row", ContentType::PlainText, None, None);
+        external.upsert(&item).unwrap();
+        state.load_more_history(state.history_page_token().unwrap());
+        assert_eq!(state.items.len(), 100);
+        assert!(state.items.iter().any(|i| i.content_hash == item.content_hash));
+        insert_item_at_age(&mut state, 9000, false, "same connection row", 0);
+        state.load_more_history(state.history_page_token().unwrap());
+        assert_eq!(state.items.len(), 132);
+        assert_eq!(state.items.iter().map(|i| i.id).collect::<HashSet<_>>().len(), 132);
+        assert!(state.items.iter().any(|i| i.full_text == "same connection row"));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn history_pages_skip_foreign_only_pages_without_stopping_early() {
+        let mut state = paged_state();
+        state.settings.filter_foreign_paths = true;
+        #[cfg(target_os = "windows")]
+        let (foreign, native) = ("/usr/share/foreign.txt", r"C:\local");
+        #[cfg(target_os = "macos")]
+        let (foreign, native) = (r"C:\foreign.txt", "/Users/local");
+        for i in 0..70 { insert_path_item_at_age(&mut state, i + 1, &format!("{foreign}{i}"), i + 1); }
+        for i in 0..65 { insert_path_item_at_age(&mut state, i + 1000, &format!("{native}{i}"), i + 1000); }
+        state.reload_items();
+        assert_eq!(state.items.len(), 50);
+        state.load_more_history(state.history_page_token().unwrap());
+        assert_eq!(state.items.len(), 65);
+        assert!(state.items.iter().all(|i| crate::core::types::path_is_native(&i.full_text)));
+        assert!(state.history_page_token().is_none());
+    }
+
+    #[test]
+    fn silent_start_and_hidden_refresh_leave_history_unloaded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let item = ClipboardItem::new_text(0, "startup history", ContentType::PlainText, None, None);
+        {
+            let db = Database::open(path.to_str().unwrap()).unwrap();
+            db.upsert(&item).unwrap();
+        }
+        let settings = AppSettings { db_path: path.to_string_lossy().into_owned(), ..Default::default() };
+        let mut state = AppState::new(settings.clone(), false);
+        assert!(state.items.is_empty());
+        for _ in 0..3 { state.reload_items(); }
+        assert!(state.items.is_empty());
+        assert!(state.needs_reload.load(Ordering::Acquire));
+        assert!(state.db.get_by_hash(item.content_hash).unwrap().is_some());
+        state.set_main_window_visible(true);
+        state.reload_items();
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].full_text, "startup history");
+        assert!(!state.needs_reload.load(Ordering::Acquire));
+        state.set_main_window_visible(false);
+        state.clear_items();
+        state.reload_items();
+        assert!(state.items.is_empty());
+        assert!(state.needs_reload.load(Ordering::Acquire));
+        let visible = AppState::new(settings, true);
+        assert_eq!(visible.items.len(), 1);
+    }
+
+    #[test]
+    fn favorites_refresh_does_not_repopulate_hidden_main_history() {
+        let (mut state, _) = test_state();
+        insert_item_at_age(&mut state, 1, false, "regular history", 1);
+        let favorite = insert_item_at_age(&mut state, 2, true, "favorite", 2);
+        state.set_main_window_visible(false);
+        state.set_quick_window_visible(true);
+        state.reload_items();
+        assert!(state.items.is_empty());
+        assert_eq!(state.quick_items().iter().map(|i| i.id).collect::<Vec<_>>(), vec![favorite]);
+        state.set_quick_window_visible(false);
+        state.clear_items();
+        state.reload_items();
+        assert!(state.items.is_empty());
+        assert!(state.quick_items().is_empty());
+    }
+
+    #[test]
+    fn favorite_import_preserves_existing_rich_text_and_notes() {
+        let (mut state, _) = test_state();
+        let item = ClipboardItem::new_text(
+            0,
+            "收藏文字",
+            ContentType::RichText,
+            None,
+            Some(&RichData {
+                html: Some("<b>收藏文字</b>".into()),
+                ..Default::default()
+            }),
+        );
+        state.db.upsert(&item).unwrap();
+        let id = state.db.get_by_hash(item.content_hash).unwrap().unwrap().id;
+        state.db.update_note(id, "保留备注").unwrap();
+        let plain = ClipboardItem::new_text(0, "收藏文字", ContentType::PlainText, None, None);
+        assert_eq!(state.import_favorites(vec![plain]).unwrap(), 1);
+        let saved = state.db.get_by_id(id).unwrap().unwrap();
+        assert!(saved.is_favorite);
+        assert_eq!(saved.content_type, ContentType::RichText);
+        assert_eq!(saved.note, "保留备注");
+    }
+
+    #[test]
+    fn folder_path_favorite_migrates_legacy_file_entry() {
+        let (mut state, _) = test_state();
+        let path = r"C:\资料";
+        let mut legacy = ClipboardItem::new_text(0, "", ContentType::File, None, None);
+        legacy.content_hash = 42;
+        legacy.file_data = "legacy folder data".into();
+        state.db.upsert(&legacy).unwrap();
+        let id = state.db.get_by_hash(42).unwrap().unwrap().id;
+
+        let mut folder = ClipboardItem::new_text(0, path, ContentType::PlainText, None, None);
+        folder.content_hash = 42;
+        folder.meta_type = "path".into();
+        state.import_favorites(vec![folder]).unwrap();
+
+        let saved = state.db.get_by_id(id).unwrap().unwrap();
+        assert_eq!(saved.content_type, ContentType::PlainText);
+        assert_eq!(saved.full_text, path);
+        assert_eq!(saved.meta_type, "path");
+        assert!(saved.file_data.is_empty());
+        assert!(saved.is_favorite);
+    }
+
+    #[test]
+    fn merged_rich_filter_loads_both_plain_and_rich_content() {
+        let (mut state, _) = test_state();
+        for item in [
+            ClipboardItem::new_text(0, "普通", ContentType::PlainText, None, None),
+            ClipboardItem::new_text(0, "富文本", ContentType::RichText, None, None),
+        ] {
+            state.db.upsert(&item).unwrap();
+        }
+        state.filters.toggle_type("rich_text");
+        state.reload_items();
+        assert_eq!(state.items.len(), 2);
+    }
+    use crate::core::types::{ClipboardItem, ContentType, RichData};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn extracting_links_preserves_original_source_and_source_filter() {
@@ -4089,9 +4202,11 @@ mod tests {
             .filter(|item| item.meta_type == "link")
             .collect();
         assert_eq!(links.len(), 2);
-        assert!(links
-            .iter()
-            .all(|item| item.source_app_name == source.app_name));
+        assert!(
+            links
+                .iter()
+                .all(|item| item.source_app_name == source.app_name)
+        );
         for link in &links {
             let saved = state.db.get_by_id(link.id).unwrap().unwrap();
             assert_eq!(saved.source_app_icon, source.icon_base64);
@@ -4218,148 +4333,6 @@ mod tests {
         assert_eq!(state.items.len(), 2);
     }
 
-    fn test_state() -> (AppState, Arc<AtomicBool>) {
-        let db = Database::open(":memory:").unwrap();
-        let dirty = Arc::new(AtomicBool::new(false));
-        let settings = AppSettings {
-            db_path: ":memory:".to_string(),
-            ..Default::default()
-        };
-        let state = AppState {
-            settings,
-            db,
-            source_app_names: Vec::new(),
-            source_app_icons: Default::default(),
-            items: Vec::new(),
-            pending_images: Vec::new(),
-            tags: Vec::new(),
-            filters: ClipboardFilters::default(),
-            quick_filters: ClipboardFilters::default(),
-            quick_items: Vec::new(),
-            quick_keyword: String::new(),
-            quick_window_visible: false,
-            alt_pressed: false,
-            main_window_active: false,
-            alt_hint_gated: false,
-            alt_hint_generation: 0,
-            has_hotkey_items: false,
-            has_favorite_items: false,
-            clearable_history_count: 0,
-            clear_data_include_favorites: false,
-            clear_data_include_tagged: false,
-            clear_data_include_noted: false,
-            clear_data_deletable_count: 0,
-            has_transfer_files: false,
-            transfer_filter_active: false,
-            transfer_entries: Vec::new(),
-            pending_transfer_commands: VecDeque::new(),
-            pending_transfer_downloads: HashSet::new(),
-            pending_transfer_pin_updates: HashSet::new(),
-            pending_transfer_uploads: HashSet::new(),
-            transfer_busy: false,
-            transfer_refreshing: false,
-            selected_ids: Vec::new(),
-            editing_tag_id: -1,
-            editing_tag_name: String::new(),
-            editing_tag_color: "#3B82F6".into(),
-            editing_item_id: -1,
-            editing_item: None,
-            editing_is_new: false,
-            edit_session: 0,
-            batch_pasting: Arc::new(AtomicBool::new(false)),
-            skip_next: Arc::new(AtomicBool::new(false)),
-            sync_dirty: dirty.clone(),
-            bitmap_paste_finished: Arc::new(AtomicBool::new(false)),
-            needs_reload: Arc::new(AtomicBool::new(false)),
-            last_usage_touched_ids: Vec::new(),
-            usage_sync_requires_full_reload: false,
-            pending_hotkey_unregister: Vec::new(),
-            external_editor_targets: Vec::new(),
-            toast_message: None,
-            toast_is_warning: false,
-            foreground_app_name: String::new(),
-            foreground_window_title: String::new(),
-            foreground_app_icon_base64: String::new(),
-            hotkey_recording: false,
-            recording_quick_hotkey: false,
-            recording_paste_plain_hotkey: false,
-            pending_single_hotkey: None,
-            sync: SyncState::default(),
-            update_available: None,
-            update_phase: UpdatePhase::Idle,
-        };
-        (state, dirty)
-    }
-
-    #[test]
-    fn tag_reorder_persists_across_reload_and_keeps_filter_and_pin_state() {
-        let (mut state, dirty) = test_state();
-        for name in ["A", "B", "C", "D"] {
-            state.db.create_tag(name, "FF0000").unwrap();
-        }
-        state.reload_tags();
-        let ids: Vec<_> = state.tags.iter().map(|tag| tag.id).collect();
-        state.filters.tag_ids = vec![ids[0], ids[3]];
-        state.settings.pinned_tag_ids = vec![ids[0]];
-        // Move the last tag before the first from a view showing only those two.
-        state.reorder_tag(ids[3], ids[0], false);
-        let expected = vec![ids[3], ids[0], ids[1], ids[2]];
-        assert_eq!(
-            state.tags.iter().map(|tag| tag.id).collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(state.filters.tag_ids, vec![ids[0], ids[3]]);
-        assert_eq!(state.settings.pinned_tag_ids, vec![ids[0]]);
-        assert!(!dirty.load(Ordering::SeqCst));
-        // Round-trip the settings as on restart, then reload the database.
-        let serialized = toml::to_string(&state.settings).unwrap();
-        state.settings = toml::from_str(&serialized).unwrap();
-        state.tags.clear();
-        state.reload_tags();
-        assert_eq!(
-            state.tags.iter().map(|tag| tag.id).collect::<Vec<_>>(),
-            expected
-        );
-        let new_id = state.db.create_tag("E", "00FF00").unwrap();
-        state.reload_tags();
-        assert_eq!(state.tags.last().unwrap().id, new_id);
-        let removed_uid = state.tags[0].uid.clone();
-        assert!(state.delete_tag(ids[3]));
-        assert!(!state.settings.tag_order.contains(&removed_uid));
-        assert_eq!(
-            state.tags.iter().map(|tag| tag.id).collect::<Vec<_>>(),
-            vec![ids[0], ids[1], ids[2], new_id]
-        );
-    }
-
-    #[test]
-    fn tag_reorder_ignores_stale_ids_and_preserves_unknown_uid_order() {
-        let (mut state, _) = test_state();
-        let first = state.db.create_tag("A", "FF0000").unwrap();
-        let second = state.db.create_tag("B", "00FF00").unwrap();
-        state.reload_tags();
-        state.settings.tag_order = vec![
-            "deleted-or-another-database".into(),
-            state
-                .tags
-                .iter()
-                .find(|tag| tag.id == second)
-                .unwrap()
-                .uid
-                .clone(),
-        ];
-        state.reload_tags();
-        assert_eq!(
-            state.tags.iter().map(|tag| tag.id).collect::<Vec<_>>(),
-            vec![second, first]
-        );
-        let order = state.settings.tag_order.clone();
-        state.reorder_tag(-1, first, true);
-        state.reorder_tag(first, -1, false);
-        state.reorder_tag(first, first, true);
-        assert_eq!(state.settings.tag_order, order);
-    }
-
     #[test]
     fn type_filter_reorder_preserves_visibility_and_active_filter() {
         use crate::core::settings::TypeFilterEntry;
@@ -4428,6 +4401,52 @@ mod tests {
 
     fn item_texts(state: &AppState) -> Vec<&str> {
         state.items.iter().map(|i| i.full_text.as_str()).collect()
+    }
+    #[test]
+    fn favorites_sort_modes_keep_stable_manual_positions() {
+        use crate::core::settings::FavoritesSort;
+        let now = chrono::Utc::now();
+        let mut alpha = make_item(1, ContentType::PlainText, true, "Alpha");
+        let mut beta = make_item(2, ContentType::PlainText, true, "beta");
+        let mut gamma = make_item(3, ContentType::PlainText, true, "Gamma");
+        alpha.updated_at = now - chrono::Duration::seconds(2);
+        beta.updated_at = now;
+        gamma.updated_at = now - chrono::Duration::seconds(1);
+        let order = vec![
+            gamma.content_hash.to_string(),
+            alpha.content_hash.to_string(),
+            beta.content_hash.to_string(),
+        ];
+        let mut items = vec![beta, gamma, alpha];
+        sort_favorites(&mut items, FavoritesSort::Name, &order);
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 3]);
+        sort_favorites(&mut items, FavoritesSort::Time, &order);
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [2, 3, 1]);
+        sort_favorites(&mut items, FavoritesSort::Manual, &order);
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [3, 1, 2]);
+        items[0].id = 99;
+        sort_favorites(&mut items, FavoritesSort::Manual, &order);
+        assert_eq!(
+            items[0].id, 99,
+            "manual order follows content, not database IDs"
+        );
+        assert!(crate::core::reorder::move_relative(&mut items, 0, 2, true));
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 99]);
+    }
+
+    #[test]
+    fn favorites_panel_never_inherits_nonfavorite_history() {
+        let (mut state, _) = test_state();
+        insert_item_at_age(&mut state, 1, false, "普通记录", 1);
+        let favorite = insert_item_at_age(&mut state, 2, true, "已收藏记录", 2);
+        state.filters.toggle_type("image");
+        state.reload_quick_items();
+        assert_eq!(
+            state.quick_items().iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![favorite]
+        );
+        state.reload_quick_items();
+        assert!(state.quick_items().iter().all(|i| i.is_favorite));
     }
 
     /// Insert a path-type item; used with `filter_foreign_paths` tests.
@@ -4818,35 +4837,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn latest_hotkey_slot_uses_unfiltered_latest_items() {
-        let (mut state, _dirty) = test_state();
-        let base = chrono::Utc::now() - chrono::Duration::hours(1);
-
-        let mut older = make_item(1, ContentType::PlainText, false, "visible older");
-        older.created_at = base;
-        older.updated_at = base;
-        let older_hash = older.content_hash;
-        state.db.upsert(&older).unwrap();
-
-        let mut newer = make_item(2, ContentType::PlainText, false, "hidden newer");
-        newer.created_at = base + chrono::Duration::minutes(10);
-        newer.updated_at = newer.created_at;
-        let newer_hash = newer.content_hash;
-        state.db.upsert(&newer).unwrap();
-
-        let older_id = state.db.get_by_hash(older_hash).unwrap().unwrap().id;
-        let newer_id = state.db.get_by_hash(newer_hash).unwrap().unwrap().id;
-
-        state.filters.set_keyword("visible");
-        state.reload_items();
-        assert_eq!(state.items.len(), 1);
-        assert_eq!(state.items[0].id, older_id);
-
-        assert_eq!(state.latest_hotkey_item_id(0), Some(newer_id));
-        assert_eq!(state.latest_hotkey_item_id(1), Some(older_id));
-    }
-
     // ── should_mark_sync_dirty ──────────────────────────────────────
 
     #[test]
@@ -4927,7 +4917,8 @@ mod tests {
         state.set_source_app_filter(Some("Browser"));
         assert_eq!(state.items.len(), 1);
         assert!(state.filters.is_source_app_active("Browser"));
-        state.toggle_favorites_filter();
+        state.filters.toggle_favorites_only();
+        state.reload_items();
         assert!(state.items.is_empty());
         state.set_source_app_filter(Some("O'Reilly"));
         assert_eq!(state.items.len(), 1);
@@ -5001,41 +4992,6 @@ mod tests {
         let visible_after_db_filter = state.visible_items();
         assert_eq!(visible_after_db_filter.len(), 1);
         assert!(visible_after_db_filter[0].id < 0);
-    }
-
-    #[test]
-    fn transfer_download_is_tracked_per_entry_and_deduplicated() {
-        let (mut state, _dirty) = test_state();
-        let hash = "b".repeat(64);
-        state.transfer_filter_active = true;
-        state.transfer_entries = vec![crate::core::transfer_types::ResolvedEntry {
-            entry: crate::core::transfer_types::ManifestEntry {
-                hash: hash.clone(),
-                blob_id: String::new(),
-                name: "archive.zip".into(),
-                ext: "zip".into(),
-                size: 42,
-                uploaded_at: chrono::Utc::now().to_rfc3339(),
-                expires_at: String::new(),
-                uploaded_by: "test".into(),
-                pinned: false,
-            },
-            is_local: false,
-            local_path: None,
-        }];
-
-        state.download_transfer_entry(&hash);
-        state.download_transfer_entry(&hash);
-
-        assert_eq!(state.pending_transfer_commands.len(), 1);
-        assert!(state.pending_transfer_downloads.contains(&hash));
-        let visible = state.visible_items();
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].tags[0].name, I18nKey::TransferDownloading.text());
-        assert_eq!(
-            visible[0].tags[0].uid,
-            crate::core::transfer_types::TRANSFER_STATUS_DOWNLOADING_UID
-        );
     }
 
     /// Opening an entry externally hands over what the edit panel edits: the
@@ -5245,62 +5201,6 @@ mod tests {
     }
 
     #[test]
-    fn transfer_upload_is_deduplicated_while_the_source_is_pending() {
-        let (mut state, _dirty) = test_state();
-        let directory = std::env::temp_dir().join(format!(
-            "clippi-pending-upload-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("file.bin");
-        std::fs::write(&path, b"test").unwrap();
-        let mut item = make_item(0, ContentType::File, false, "file.bin");
-        item.content_hash = 0xabcdef;
-        item.file_data = FileData {
-            files: vec![crate::core::types::FileInfo {
-                name: "file.bin".into(),
-                path: path.to_string_lossy().into_owned(),
-                is_dir: false,
-            }],
-            ..Default::default()
-        }
-        .to_json();
-        state.db.upsert(&item).unwrap();
-        let item_id = state.db.get_by_hash(item.content_hash).unwrap().unwrap().id;
-        state.settings.transfer_station_enabled = true;
-        state
-            .settings
-            .sync_backends
-            .push(crate::core::settings::BackendConfig {
-                id: "local".into(),
-                enabled: true,
-                backend_type: "local_folder".into(),
-                name: "local".into(),
-                folder_path: directory.to_string_lossy().into_owned(),
-                device_name: "test".into(),
-                last_sync_at: String::new(),
-                last_item_count: 0,
-                last_tag_count: 0,
-                sync_interval_secs: None,
-                webdav_url: String::new(),
-                webdav_root_url: String::new(),
-                webdav_path: String::new(),
-                webdav_username: String::new(),
-                webdav_password: String::new(),
-            });
-
-        state.upload_to_transfer_station(item_id);
-        state.upload_to_transfer_station(item_id);
-
-        assert_eq!(state.pending_transfer_commands.len(), 1);
-        assert!(state
-            .pending_transfer_uploads
-            .contains(path.to_string_lossy().as_ref()));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
     fn deleting_local_db_file_changes_transfer_entry_to_cloud_only() {
         let (mut state, _dirty) = test_state();
         let directory = std::env::temp_dir().join(format!(
@@ -5392,13 +5292,15 @@ mod tests {
         assert!(!state.transfer_filter_active);
         assert!(!state.transfer_refreshing);
         assert_eq!(state.pending_transfer_commands.len(), 2);
-        assert!(state
-            .pending_transfer_commands
-            .iter()
-            .any(|command| matches!(
-                command,
-                crate::services::transfer_station::TransferCommand::Cleanup
-            )));
+        assert!(
+            state
+                .pending_transfer_commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    crate::services::transfer_station::TransferCommand::Cleanup
+                ))
+        );
         assert!(matches!(
             state.pending_transfer_commands.back(),
             Some(crate::services::transfer_station::TransferCommand::Upload { .. })
@@ -5510,13 +5412,15 @@ mod tests {
         state.delete_transfer_entries(&[first_hash, "e".repeat(64), second_hash]);
 
         assert_eq!(state.pending_transfer_commands.len(), 2);
-        assert!(state
-            .pending_transfer_commands
-            .iter()
-            .all(|command| matches!(
-                command,
-                crate::services::transfer_station::TransferCommand::Delete { .. }
-            )));
+        assert!(
+            state
+                .pending_transfer_commands
+                .iter()
+                .all(|command| matches!(
+                    command,
+                    crate::services::transfer_station::TransferCommand::Delete { .. }
+                ))
+        );
     }
 
     #[test]
@@ -5643,61 +5547,6 @@ mod tests {
             state.toast_message,
             Some(I18nKey::TransferEntryExpired.text().into())
         );
-    }
-
-    #[test]
-    fn visible_items_expose_pinned_and_retention_metadata_tags() {
-        let (mut state, _dirty) = test_state();
-        state.transfer_filter_active = true;
-        let expires_at = (chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339();
-        state.transfer_entries = vec![crate::core::transfer_types::ResolvedEntry {
-            entry: crate::core::transfer_types::ManifestEntry {
-                hash: "a".repeat(64),
-                blob_id: String::new(),
-                name: "pin.bin".into(),
-                ext: "bin".into(),
-                size: 1,
-                uploaded_at: chrono::Utc::now().to_rfc3339(),
-                expires_at: expires_at.clone(),
-                uploaded_by: "test".into(),
-                pinned: true,
-            },
-            is_local: false,
-            local_path: None,
-        }];
-
-        let visible = state.visible_items();
-        assert_eq!(visible.len(), 1);
-        let uids: Vec<&str> = visible[0].tags.iter().map(|tag| tag.uid.as_str()).collect();
-        assert!(uids.contains(&crate::core::transfer_types::TRANSFER_STATUS_PINNED_UID));
-        assert!(uids.contains(&crate::core::transfer_types::TRANSFER_STATUS_RETENTION_UID));
-        let retention = visible[0]
-            .tags
-            .iter()
-            .find(|tag| tag.uid == crate::core::transfer_types::TRANSFER_STATUS_RETENTION_UID)
-            .unwrap();
-        assert_eq!(retention.updated_at, expires_at);
-
-        // Global retention off: stale explicit expirations are ignored too,
-        // so the card can never show a countdown while cleanup is disabled.
-        state.settings.transfer_retention_days = 0;
-        let visible = state.visible_items();
-        let retention = visible[0]
-            .tags
-            .iter()
-            .find(|tag| tag.uid == crate::core::transfer_types::TRANSFER_STATUS_RETENTION_UID)
-            .unwrap();
-        assert!(retention.updated_at.is_empty());
-
-        // ... and entries without any explicit expiry stay timeless as well.
-        state.transfer_entries[0].entry.expires_at.clear();
-        let visible = state.visible_items();
-        let retention = visible[0]
-            .tags
-            .iter()
-            .find(|tag| tag.uid == crate::core::transfer_types::TRANSFER_STATUS_RETENTION_UID)
-            .unwrap();
-        assert!(retention.updated_at.is_empty());
     }
 
     #[test]
@@ -6057,350 +5906,20 @@ mod tests {
         );
     }
 
-    // ── toggle_item_tag sync_dirty ─────────────────────────────────
-
-    fn setup_tag(state: &mut AppState) -> i64 {
-        // Create a tag
-        state.db.create_tag("test-tag", "#FF0000").unwrap()
-    }
-
-    #[test]
-    fn clear_data_count_reflects_tag_mutations_when_the_dialog_opens() {
-        let (mut state, _dirty) = test_state();
-        let tag_id = setup_tag(&mut state);
-        let item = make_item(1, ContentType::PlainText, false, "history");
-        state.db.upsert(&item).unwrap();
-        let id = state.db.get_by_hash(item.content_hash).unwrap().unwrap().id;
-        state.reload_items();
-
-        // The dialog recomputes its count for the current selection when it
-        // opens, so tag mutations never need to touch the reload path.
-        let assert_counts = |state: &mut AppState, expected| {
-            assert_eq!(state.clearable_history_count(), 1);
-            state.reset_clear_data_selection();
-            assert_eq!(state.clear_data_deletable_count(), expected);
-        };
-        assert_counts(&mut state, 1);
-        state.toggle_item_tag(id, tag_id);
-        assert_counts(&mut state, 0);
-        state.toggle_item_tag(id, tag_id);
-        assert_counts(&mut state, 1);
-        state.batch_add_tag(&[id], tag_id);
-        assert_counts(&mut state, 0);
-        state.batch_remove_tag(&[id], tag_id);
-        assert_counts(&mut state, 1);
-        state.batch_add_tag(&[id], tag_id);
-        state.clear_item_tags(id);
-        assert_counts(&mut state, 1);
-        state.batch_add_tag(&[id], tag_id);
-        state.clear_tags_for_items(&[id]);
-        assert_counts(&mut state, 1);
-    }
-
     // ── delete_tag ─────────────────────────────────
-
-    #[test]
-    fn delete_tag_removes_tag_and_associations_but_keeps_items() {
-        let (mut state, _dirty) = test_state();
-        let tag_id = setup_tag(&mut state);
-        let item = make_item(1, ContentType::PlainText, false, "tagged");
-        state.db.upsert(&item).unwrap();
-        let item_id = state.db.get_by_hash(item.content_hash).unwrap().unwrap().id;
-        state.db.add_item_tag(item_id, tag_id).unwrap();
-
-        // Activate the tag filter in both windows and pin it in the sidebar.
-        state.filters.tag_ids.push(tag_id);
-        state.quick_filters.tag_ids.push(tag_id);
-        state.settings.pinned_tag_ids.push(tag_id);
-
-        assert!(state.delete_tag(tag_id));
-
-        // Tag is gone from the reloaded tag list.
-        assert!(state.tags.iter().all(|t| t.id != tag_id));
-        // Filter and pinned-sidebar entries were cleaned up.
-        assert!(!state.filters.tag_ids.contains(&tag_id));
-        assert!(!state.quick_filters.tag_ids.contains(&tag_id));
-        assert!(!state.settings.pinned_tag_ids.contains(&tag_id));
-        // The clipboard item survived; its tag association is gone.
-        let item = state.db.get_by_id_with_tags(item_id).unwrap().unwrap();
-        assert!(item.tags.is_empty());
-    }
-
-    fn source_filter_state() -> AppState {
-        let (mut state, _) = test_state();
-        state.settings.show_source_app = true;
-        state.settings.source_app_filter_enabled = true;
-        for (id, name) in [(1, "Browser"), (2, "Editor")] {
-            let mut item = make_item(id, ContentType::PlainText, false, &format!("item-{id}"));
-            item.source_app_name = name.into();
-            state.db.upsert(&item).unwrap();
-        }
-        state.reload_items();
-        state
-    }
-
-    #[test]
-    fn switching_windows_keeps_source_type_and_favorites_but_not_main_search() {
-        let (mut state, _) = test_state();
-        // The quick popup is on screen in this scenario, which is what makes
-        // `reload_items()` keep its own page current.
-        state.set_quick_window_visible(true);
-        state.settings.show_source_app = true;
-        state.settings.source_app_filter_enabled = true;
-        for (id, app, kind, text, favorite) in [
-            (1, "Browser", ContentType::PlainText, "invoice april", true),
-            (2, "Browser", ContentType::PlainText, "meeting notes", false),
-            (3, "Browser", ContentType::Image, "invoice scan", false),
-            (4, "Editor", ContentType::PlainText, "invoice draft", true),
-        ] {
-            let mut item = make_item(id, kind, favorite, text);
-            item.source_app_name = app.into();
-            state.db.upsert(&item).unwrap();
-            if favorite {
-                let saved = state.db.get_by_hash(item.content_hash).unwrap().unwrap();
-                state.db.set_favorite(saved.id, true).unwrap();
-            }
-        }
-        state.set_source_app_filter(Some("Browser"));
-        state.toggle_type_filter("plain_text");
-        state.set_keyword("invoice");
-        assert_eq!(state.items.len(), 1);
-        assert_eq!(state.items[0].full_text, "invoice april");
-
-        // Hiding the main window releases its items. The quick window has its
-        // own search, while retaining the visible source/type filter choices.
-        state.clear_items();
-        state.reload_quick_items();
-        assert_eq!(state.quick_items().len(), 2);
-        assert!(state
-            .quick_items()
-            .iter()
-            .all(|item| item.source_app_name == "Browser"
-                && item.content_type == ContentType::PlainText));
-        state.quick_toggle_favorites_filter();
-        assert_eq!(state.quick_items().len(), 1);
-        assert_eq!(state.quick_items()[0].full_text, "invoice april");
-        state.quick_set_source_app_filter(Some("Editor"));
-        assert_eq!(state.quick_items()[0].full_text, "invoice draft");
-
-        // Returning to the main window keeps its search and uses the source
-        // selected in the synced quick window.
-        state.reload_items();
-        assert_eq!(state.items.len(), 1);
-        assert_eq!(state.items[0].full_text, "invoice draft");
-        assert_eq!(state.filters.keyword_terms(), ["invoice"]);
-        state.quick_set_source_app_filter(None);
-        assert_eq!(state.items.len(), 2);
-        assert_eq!(state.quick_items().len(), 2);
-    }
-
-    #[test]
-    fn reopening_quick_window_after_copying_refreshes_sources_and_keeps_its_filter() {
-        let mut state = source_filter_state();
-        state.set_quick_window_sync_filters(false);
-        state.quick_set_source_app_filter(Some("Browser"));
-        state.clear_items();
-        for (id, app, text) in [
-            (3, "Terminal", "new terminal clip"),
-            (4, "Browser", "new browser clip"),
-        ] {
-            let mut item = make_item(id, ContentType::PlainText, false, text);
-            item.source_app_name = app.into();
-            state.db.upsert(&item).unwrap();
-        }
-        state.reset_quick_source_filter_for_show();
-        state.reload_quick_items();
-        assert_eq!(state.source_app_names, ["Browser", "Editor", "Terminal"]);
-        assert!(state.quick_filters().is_source_app_active("Browser"));
-        assert_eq!(state.quick_items().len(), 2);
-        assert!(state
-            .quick_items()
-            .iter()
-            .any(|item| item.full_text == "new browser clip"));
-        state.quick_set_source_app_filter(Some("Terminal"));
-        assert_eq!(state.quick_items().len(), 1);
-        assert_eq!(state.quick_items()[0].full_text, "new terminal clip");
-        state.quick_set_source_app_filter(None);
-        assert_eq!(state.quick_items().len(), 4);
-    }
-
-    #[test]
-    fn quick_source_filter_shares_selection_with_main_when_sync_is_on() {
-        let mut state = source_filter_state();
-        state.quick_set_source_app_filter(Some("Browser"));
-        assert!(state.filters.is_source_app_active("Browser"));
-        assert_eq!(state.items.len(), 1);
-        assert_eq!(state.quick_items().len(), 1);
-        state.quick_set_source_app_filter(None);
-        assert_eq!(state.items.len(), 2);
-        assert_eq!(state.quick_items().len(), 2);
-    }
-
-    #[test]
-    fn quick_source_filter_can_clear_its_seeded_selection_independently() {
-        let mut state = source_filter_state();
-        state.set_source_app_filter(Some("Browser"));
-        state.set_quick_window_sync_filters(false);
-        assert!(state.quick_filters().is_source_app_active("Browser"));
-        state.quick_set_source_app_filter(None);
-        assert_eq!(state.quick_items().len(), 2);
-        assert!(state.filters.is_source_app_active("Browser"));
-        assert_eq!(state.items.len(), 1);
-        state.quick_set_source_app_filter(Some("Editor"));
-        assert_eq!(state.quick_items()[0].source_app_name, "Editor");
-        state.set_quick_window_sync_filters(true);
-        assert_eq!(state.quick_items()[0].source_app_name, "Browser");
-    }
-
-    #[test]
-    fn disabling_source_controls_clears_both_windows_filters() {
-        let mut state = source_filter_state();
-        // Keep the popup's own page current across the main-window reloads this
-        // test drives, the way an open popup does in production.
-        state.set_quick_window_visible(true);
-        state.set_source_app_filter(Some("Browser"));
-        state.set_quick_window_sync_filters(false);
-        state.quick_set_source_app_filter(Some("Editor"));
-        state.toggle_source_app_filter_enabled();
-        assert!(!state.filters.has_source_app_filter());
-        assert!(!state.quick_filters().has_source_app_filter());
-        assert_eq!(state.quick_items().len(), 2);
-        state.toggle_source_app_filter_enabled();
-        state.set_source_app_filter(Some("Browser"));
-        state.quick_set_source_app_filter(Some("Editor"));
-        state.toggle_show_source_app();
-        assert!(!state.filters.has_source_app_filter());
-        assert!(!state.quick_filters().has_source_app_filter());
-        assert_eq!(state.items.len(), 2);
-        assert_eq!(state.quick_items().len(), 2);
-    }
-
-    #[test]
-    fn quick_source_reset_respects_the_setting_and_filter_sync() {
-        let mut state = source_filter_state();
-        state.set_source_app_filter(Some("Browser"));
-        state.set_quick_window_sync_filters(false);
-        state.quick_set_source_app_filter(Some("Editor"));
-        state.reset_quick_source_filter_for_show();
-        assert!(state.quick_filters().is_source_app_active("Editor"));
-        state.settings.reset_source_filter_on_show = true;
-        state.reset_quick_source_filter_for_show();
-        state.reload_quick_items();
-        assert!(!state.quick_filters().has_source_app_filter());
-        assert_eq!(state.quick_items().len(), 2);
-        assert!(state.filters.is_source_app_active("Browser"));
-        state.set_quick_window_sync_filters(true);
-        state.reset_quick_source_filter_for_show();
-        state.reload_quick_items();
-        assert!(!state.filters.has_source_app_filter());
-        assert_eq!(state.items.len(), 2);
-    }
-
-    /// 默认与主窗口共用筛选：快速窗口内的筛选操作作用于同一份筛选状态。
-    #[test]
-    fn quick_window_filters_follow_the_main_list_by_default() {
-        let (mut state, _dirty) = test_state();
-        insert_item_at_age(&mut state, 1, false, "alpha", 1);
-        state.reload_items();
-
-        assert!(!state.quick_filters_independent());
-        state.quick_toggle_favorites_filter();
-
-        assert!(state.filters.is_favorites_active(), "主窗口同步变化");
-        assert!(state.quick_filters().is_favorites_active());
-        assert!(state.quick_items().is_empty());
-    }
-
-    /// 关闭同步后两者独立：主窗口切换标签不影响快速窗口，反之亦然。
-    #[test]
-    fn quick_window_filters_stay_separate_when_sync_is_off() {
-        let (mut state, _dirty) = test_state();
-        let tag_id = state.db.create_tag("work", "#FF0000").unwrap();
-        let tagged = insert_item_at_age(&mut state, 1, false, "tagged", 1);
-        state.db.add_item_tag(tagged, tag_id).unwrap();
-        insert_item_at_age(&mut state, 2, false, "plain", 2);
-        state.reload_tags();
-        state.reload_items();
-        state.set_quick_window_sync_filters(false);
-        assert!(state.quick_filters_independent());
-
-        // 主窗口切换标签：快速窗口仍为两条。
-        state.toggle_tag_filter(tag_id);
-        assert_eq!(state.items.len(), 1);
-        assert!(state.quick_filters().tag_ids.is_empty());
-        assert_eq!(state.quick_items().len(), 2);
-
-        // 快速窗口切换标签：主窗口的筛选状态保持不变。
-        state.quick_toggle_tag_filter(tag_id);
-        assert_eq!(state.quick_filters().tag_ids, vec![tag_id]);
-        assert_eq!(state.quick_items().len(), 1);
-        assert_eq!(
-            state.filters.tag_ids,
-            vec![tag_id],
-            "主窗口的筛选未被快速窗口改动"
-        );
-    }
-
-    /// 关闭同步时快速窗口沿用当前筛选状态，此后两者各自变化。
-    #[test]
-    fn turning_filter_sync_off_hands_the_popup_the_current_filters() {
-        let (mut state, _dirty) = test_state();
-        let tag_id = state.db.create_tag("work", "#FF0000").unwrap();
-        let tagged = insert_item_at_age(&mut state, 1, false, "tagged", 1);
-        state.db.add_item_tag(tagged, tag_id).unwrap();
-        insert_item_at_age(&mut state, 2, false, "plain", 2);
-        state.reload_tags();
-        state.filters.tag_ids.push(tag_id);
-        state.filters.set_keyword("tagged");
-        state.filters.toggle_hotkeys_only();
-        state.reload_items();
-
-        state.set_quick_window_sync_filters(false);
-
-        assert_eq!(state.quick_filters().tag_ids, vec![tag_id]);
-        assert_eq!(state.quick_items().len(), 1);
-        // 关键词与「仅热键」在快速窗口内没有对应控件，带入后无法清除。
-        assert!(!state.quick_filters().has_keyword());
-        assert!(!state.quick_filters().is_hotkeys_active());
-
-        // 重新开启同步后恢复跟随主窗口。
-        state.set_quick_window_sync_filters(true);
-        assert!(!state.quick_filters_independent());
-        state.filters = ClipboardFilters::default();
-        state.reload_items();
-        assert_eq!(state.quick_items().len(), 2);
-    }
-
-    /// 类型筛选项被隐藏后两处筛选一并取消，不留不可见、无法清除的条件。
-    #[test]
-    fn hiding_a_type_filter_leaves_neither_window_filtering_by_it() {
-        let (mut state, _dirty) = test_state();
-        // The popup is open: a main-window reload must keep its page current.
-        state.set_quick_window_visible(true);
-        insert_item_at_age(&mut state, 1, false, "alpha", 1);
-        state.set_quick_window_sync_filters(false);
-        state.quick_toggle_type_filter("image");
-        assert!(state.quick_items().is_empty(), "数据库中无图片条目");
-
-        state.deactivate_type_filter("image");
-
-        assert!(!state.quick_filters().is_type_active("image"));
-        assert!(!state.filters.is_type_active("image"));
-        assert_eq!(state.quick_items().len(), 1);
-    }
 
     #[test]
     fn quick_search_uses_full_content_and_scans_past_initial_page() {
         let (mut state, _dirty) = test_state();
         state.settings.max_items = 0;
         let text = format!("{} hiddenneedle", "x".repeat(12_000));
-        let older_id = insert_item_at_age(&mut state, 1, false, &text, 1000);
+        let older_id = insert_item_at_age(&mut state, 1, true, &text, 1000);
         for id in 2..=206 {
-            insert_item_at_age(&mut state, id, false, &format!("recent {id}"), id);
+            insert_item_at_age(&mut state, id, true, &format!("recent {id}"), id);
         }
         state.set_quick_window_visible(true);
         state.reload_quick_items();
-        assert!(!state.quick_items().iter().any(|item| item.id == older_id));
+        assert!(state.quick_items().iter().any(|item| item.id == older_id));
         state.set_quick_keyword("hiddenneedle");
         assert_eq!(
             state
@@ -6416,34 +5935,12 @@ mod tests {
             vec![older_id]
         );
         state.set_quick_keyword("");
-        assert_eq!(state.quick_items().len(), 200);
+        assert_eq!(state.quick_items().len(), 206);
     }
 
     #[test]
-    fn quick_type_toggle_keeps_search_and_independent_main_filters() {
-        let (mut state, _dirty) = test_state();
-        insert_item_at_age(&mut state, 1, false, "needle plain", 1);
-        let mut image = make_item(2, ContentType::Image, false, "needle image");
-        image.created_at = chrono::Utc::now();
-        image.updated_at = image.created_at;
-        state.db.upsert(&image).unwrap();
-        state.set_quick_window_visible(true);
-        state.reload_quick_items();
-        state.set_quick_window_sync_filters(false);
-        state.set_quick_keyword("needle");
-        state.quick_toggle_type_filter("plain_text");
-        assert!(state.quick_filters().is_type_active("plain_text"));
-        assert!(!state.filters.is_type_active("plain_text"));
-        assert_eq!(state.quick_items().len(), 1);
-        assert_eq!(state.quick_items()[0].full_text, "needle plain");
-        state.quick_toggle_type_filter("plain_text");
-        assert_eq!(state.quick_items().len(), 2);
-        assert_eq!(state.quick_keyword, "needle");
-    }
-
-    #[test]
-    fn quick_unfavorite_reloads_the_updated_sort_order() {
-        let (mut state, _dirty) = test_state();
+    fn quick_unfavorite_removes_item_from_favorites_panel() {
+        let (mut state, _) = test_state();
         let recent = insert_item_at_age(&mut state, 1, false, "recent", 5);
         let favorite = insert_item_at_age(&mut state, 2, true, "older favorite", 10);
         state.set_quick_window_visible(true);
@@ -6454,88 +5951,12 @@ mod tests {
                 .iter()
                 .map(|item| item.id)
                 .collect::<Vec<_>>(),
-            vec![recent, favorite]
-        );
-        state.quick_toggle_item_favorite(favorite);
-        assert_eq!(
-            state
-                .quick_items()
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>(),
-            vec![favorite, recent]
-        );
-        assert!(!state.quick_items()[0].is_favorite);
-    }
-
-    #[test]
-    fn quick_item_mutations_refresh_independent_search_and_favorites() {
-        let (mut state, _dirty) = test_state();
-        let first = insert_item_at_age(&mut state, 1, false, "needle one", 1);
-        let second = insert_item_at_age(&mut state, 2, false, "needle two", 2);
-        state.set_quick_window_visible(true);
-        state.reload_quick_items();
-        state.set_quick_window_sync_filters(false);
-        state.set_quick_keyword("needle");
-        state.quick_toggle_favorites_filter();
-        assert!(state.quick_items().is_empty());
-        state.quick_toggle_item_favorite(first);
-        state.quick_toggle_item_favorite(second);
-        assert_eq!(state.quick_items().len(), 2);
-        state.quick_toggle_item_favorite(first);
-        assert_eq!(
-            state
-                .quick_items()
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>(),
-            vec![second]
-        );
-        state.quick_delete_item(second);
-        assert!(state.quick_items().is_empty());
-        assert!(state.db.get_by_id(second).unwrap().is_none());
-        assert!(!state.items.iter().any(|item| item.id == second));
-    }
-
-    #[test]
-    fn quick_search_respects_favorites_order_and_independent_filters() {
-        let (mut state, _dirty) = test_state();
-        state.settings.search_favorites_first = true;
-        let regular = insert_item_at_age(&mut state, 1, false, "needle regular", 1);
-        let favorite = insert_item_at_age(&mut state, 2, true, "needle favorite", 2);
-        state.set_quick_window_visible(true);
-        state.reload_quick_items();
-        state.set_quick_keyword("needle");
-        assert_eq!(
-            state
-                .quick_items()
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>(),
-            vec![favorite, regular]
-        );
-        state.set_quick_window_sync_filters(false);
-        state.quick_toggle_favorites_filter();
-        assert_eq!(
-            state
-                .quick_items()
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>(),
             vec![favorite]
         );
-        state.set_quick_window_sync_filters(true);
-        assert_eq!(
-            state
-                .quick_items()
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>(),
-            vec![favorite, regular]
-        );
-        state.set_quick_window_visible(false);
-        state.reload_quick_items();
-        assert_eq!(state.quick_items().len(), 2);
+        state.quick_toggle_item_favorite(favorite);
+        assert!(state.quick_items().is_empty());
+        assert!(state.db.get_by_id(recent).unwrap().is_some());
+        assert!(!state.db.get_by_id(favorite).unwrap().unwrap().is_favorite);
     }
 
     /// 关键词归属各自的搜索框：主窗口的搜索词不进入快速窗口。
@@ -6545,15 +5966,15 @@ mod tests {
         // An open popup owns a separate page; that page is what this test
         // checks stays unfiltered by the main window's keyword.
         state.set_quick_window_visible(true);
-        insert_item_at_age(&mut state, 1, false, "alpha", 1);
-        insert_item_at_age(&mut state, 2, false, "beta", 2);
+        insert_item_at_age(&mut state, 1, true, "alpha", 1);
+        insert_item_at_age(&mut state, 2, true, "beta", 2);
         state.filters.set_keyword("alpha");
         state.reload_items();
 
         assert_eq!(state.items.len(), 1);
         assert_eq!(state.quick_items().len(), 2, "快速窗口仍显示自身那一页");
 
-        // 清空搜索词后两个窗口重新共用同一页。
+        // Clearing the history query leaves favorites-panel results independent.
         state.set_keyword("");
         assert_eq!(state.items.len(), 2);
         assert_eq!(state.quick_items().len(), 2);
@@ -6565,93 +5986,12 @@ mod tests {
         let (mut state, _dirty) = test_state();
         // The popup is open, so a main-window reload refreshes its page.
         state.set_quick_window_visible(true);
-        insert_item_at_age(&mut state, 1, false, "alpha", 1);
+        insert_item_at_age(&mut state, 1, true, "alpha", 1);
         state.filters.toggle_hotkeys_only();
         state.reload_items();
 
         assert!(state.items.is_empty(), "没有条目设置独立快捷键");
         assert_eq!(state.quick_items().len(), 1);
-    }
-
-    #[test]
-    fn delete_tag_writes_tombstone_and_marks_sync_dirty() {
-        let (mut state, dirty) = test_state();
-        let tag_id = state.db.create_tag("tomb-tag", "#00FF00").unwrap();
-        let tag_uid = state.db.get_tag_by_id(tag_id).unwrap().unwrap().uid;
-        assert!(!tag_uid.is_empty());
-
-        assert!(!dirty.load(Ordering::SeqCst));
-        assert!(state.delete_tag(tag_id));
-        assert!(dirty.load(Ordering::SeqCst));
-        // The tombstone is recorded under the tag's uid (local tags are not
-        // uid-less).
-        assert!(state.db.is_tag_tombstoned(&tag_uid, "tomb-tag").unwrap());
-    }
-
-    #[test]
-    fn delete_tag_nonexistent_is_safe_and_keeps_other_tags() {
-        let (mut state, _dirty) = test_state();
-        let tag_id = setup_tag(&mut state);
-
-        // Deleting a missing id is an idempotent no-op: it reports success,
-        // leaves the other tag intact and writes no tombstone.
-        assert!(state.delete_tag(9999));
-        assert_eq!(state.tags.len(), 1);
-        assert!(state.tags.iter().any(|t| t.id == tag_id));
-        assert!(!state.db.is_tag_tombstoned("", "test-tag").unwrap());
-    }
-
-    #[test]
-    fn keyword_search_scans_all_records_and_matches_rich_data_and_tags() {
-        let (mut state, _dirty) = test_state();
-        let now = chrono::Utc::now();
-
-        for i in 0..205 {
-            let mut item = make_item(i + 1, ContentType::PlainText, false, &format!("noise {i}"));
-            item.created_at = now - chrono::Duration::seconds(i);
-            item.updated_at = item.created_at;
-            state.db.upsert(&item).unwrap();
-        }
-
-        let mut text_item = make_item(300, ContentType::PlainText, false, "buried plain match");
-        text_item.created_at = now - chrono::Duration::days(10);
-        text_item.updated_at = text_item.created_at;
-        state.db.upsert(&text_item).unwrap();
-
-        let mut ocr_item = make_item(301, ContentType::Image, false, "screenshot");
-        ocr_item.rich_data = RichData {
-            ocr_text: Some("buried ocr match".to_string()),
-            ..Default::default()
-        }
-        .to_json();
-        ocr_item.created_at = now - chrono::Duration::days(11);
-        ocr_item.updated_at = ocr_item.created_at;
-        state.db.upsert(&ocr_item).unwrap();
-
-        let mut tagged_item = make_item(302, ContentType::PlainText, false, "tagged item");
-        tagged_item.created_at = now - chrono::Duration::days(12);
-        tagged_item.updated_at = tagged_item.created_at;
-        state.db.upsert(&tagged_item).unwrap();
-        let tagged_id = state
-            .db
-            .get_by_hash(tagged_item.content_hash)
-            .unwrap()
-            .unwrap()
-            .id;
-        let tag_id = state.db.create_tag("buried tag match", "#FF0000").unwrap();
-        state.db.add_item_tag(tagged_id, tag_id).unwrap();
-
-        state.filters.set_keyword("buried");
-        state.reload_items();
-
-        let texts: Vec<&str> = state
-            .items
-            .iter()
-            .map(|item| item.full_text.as_str())
-            .collect();
-        assert!(texts.contains(&"buried plain match"));
-        assert!(texts.contains(&"screenshot"));
-        assert!(texts.contains(&"tagged item"));
     }
 
     #[test]
@@ -6969,90 +6309,6 @@ mod tests {
         state.filters.set_keyword("xyznotexist");
         state.reload_items();
         assert_eq!(state.items.len(), 0, "不应匹配的关键词却匹配了");
-    }
-
-    #[test]
-    fn toggle_item_tag_sets_dirty_normal_mode() {
-        let (mut state, dirty) = test_state();
-        state.settings.sync_favorites_only = false;
-        let tag_id = setup_tag(&mut state);
-        let item = make_item(1, ContentType::PlainText, false, "hello");
-        state.db.upsert(&item).unwrap();
-        state.items.push(item);
-
-        state.toggle_item_tag(1, tag_id);
-        assert!(
-            dirty.load(Ordering::SeqCst),
-            "normal mode: should set dirty"
-        );
-    }
-
-    #[test]
-    fn toggle_item_tag_sets_dirty_for_favorite_in_favorites_only() {
-        let (mut state, dirty) = test_state();
-        state.settings.sync_favorites_only = true;
-        let tag_id = setup_tag(&mut state);
-        let item = make_item(1, ContentType::PlainText, true, "hello");
-        state.db.upsert(&item).unwrap();
-        state.items.push(item);
-
-        state.toggle_item_tag(1, tag_id);
-        assert!(
-            dirty.load(Ordering::SeqCst),
-            "favorite item in fav-only mode: should set dirty"
-        );
-    }
-
-    #[test]
-    fn toggle_item_tag_skips_dirty_for_non_favorite_in_favorites_only() {
-        let (mut state, dirty) = test_state();
-        state.settings.sync_favorites_only = true;
-        let tag_id = setup_tag(&mut state);
-        let item = make_item(1, ContentType::PlainText, false, "hello");
-        state.db.upsert(&item).unwrap();
-        state.items.push(item);
-
-        state.toggle_item_tag(1, tag_id);
-        assert!(
-            !dirty.load(Ordering::SeqCst),
-            "non-favorite item in fav-only mode: should NOT set dirty"
-        );
-    }
-
-    // ── clear_item_tags sync_dirty ─────────────────────────────────
-
-    #[test]
-    fn clear_item_tags_skips_dirty_for_non_favorite_in_favorites_only() {
-        let (mut state, dirty) = test_state();
-        state.settings.sync_favorites_only = true;
-        let tag_id = setup_tag(&mut state);
-        let item = make_item(1, ContentType::PlainText, false, "hello");
-        state.db.upsert(&item).unwrap();
-        state.db.add_item_tag(1, tag_id).unwrap();
-        state.items.push(item);
-
-        state.clear_item_tags(1);
-        assert!(
-            !dirty.load(Ordering::SeqCst),
-            "non-favorite item in fav-only mode: should NOT set dirty"
-        );
-    }
-
-    #[test]
-    fn clear_item_tags_sets_dirty_for_favorite_in_favorites_only() {
-        let (mut state, dirty) = test_state();
-        state.settings.sync_favorites_only = true;
-        let tag_id = setup_tag(&mut state);
-        let item = make_item(1, ContentType::PlainText, true, "hello");
-        state.db.upsert(&item).unwrap();
-        state.db.add_item_tag(1, tag_id).unwrap();
-        state.items.push(item);
-
-        state.clear_item_tags(1);
-        assert!(
-            dirty.load(Ordering::SeqCst),
-            "favorite item in fav-only mode: should set dirty"
-        );
     }
 
     // ── toggle_favorite ALWAYS sets dirty ──────────────────────────
@@ -7682,48 +6938,5 @@ mod tests {
         assert_eq!(state.items[0].updated_at, before_updated);
         assert!(!dirty.load(Ordering::SeqCst));
         assert!(state.last_usage_touched_ids.is_empty());
-    }
-
-    #[test]
-    fn alt_hints_ignore_the_hold_that_summoned_the_panel() {
-        let (mut state, _dirty) = test_state();
-
-        // The summoning Alt+key gesture is still holding Alt when the panel
-        // takes focus: arm the gate before that held state is observed, so the
-        // badges never light up for the gesture.
-        assert!(!state.arm_alt_hint_gate());
-        assert!(!state.alt_pressed);
-
-        // Repeats of the same hold (key auto-repeat, activation snapshots) and
-        // the polled physical state must all stay gated.
-        assert!(!state.observe_alt(true));
-        assert!(!state.alt_pressed);
-
-        // The release clears the gate without showing anything...
-        assert!(!state.observe_alt(false));
-        assert!(!state.alt_hint_gated);
-        assert!(!state.alt_pressed);
-
-        // ...so the next press reveals the hints normally.
-        assert!(state.observe_alt(true));
-        assert!(state.alt_pressed);
-        assert!(state.observe_alt(false));
-        assert!(!state.alt_pressed);
-    }
-
-    #[test]
-    fn alt_hint_gate_does_not_survive_a_reset() {
-        let (mut state, _dirty) = test_state();
-        state.observe_alt(true);
-        state.arm_alt_hint_gate();
-        assert!(state.alt_hint_gated);
-
-        // Hiding the window (or turning the feature off) resets both the
-        // badges and the gate, so the next show decides afresh.
-        state.set_alt_pressed(false);
-        assert!(!state.alt_hint_gated);
-        assert!(!state.alt_pressed);
-        assert!(state.observe_alt(true));
-        assert!(state.alt_pressed);
     }
 }

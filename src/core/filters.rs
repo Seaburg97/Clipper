@@ -7,7 +7,6 @@
 /// New entries added here will automatically appear in the user's type filter
 /// config on the next settings load (appended at the end, visible by default).
 pub const BUILTIN_TYPE_KEYS: &[&str] = &[
-    "plain_text",
     "rich_text",
     "image",
     "file",
@@ -31,7 +30,7 @@ pub use crate::core::search::split_keyword_terms;
 /// Unified filter state for clipboard queries.
 ///
 /// All active dimensions combine with AND logic.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipboardFilters {
     /// Content type filter: empty = all types, non-empty = any of these types
     type_filters: Vec<String>,
@@ -43,13 +42,15 @@ pub struct ClipboardFilters {
     favorites_only: bool,
     /// Hotkey filter: true = show only items with a custom hotkey
     hotkeys_only: bool,
-    /// Tag filter: empty = no tag filter, non-empty = item must have at least one of these tags
-    pub tag_ids: Vec<i64>,
-    /// Tag match mode: false = OR (any selected tag), true = AND (all selected tags)
-    tag_match_all: bool,
 }
 
 impl ClipboardFilters {
+    pub fn favorites() -> Self {
+        Self {
+            favorites_only: true,
+            ..Self::default()
+        }
+    }
     pub fn set_source_app(&mut self, name: Option<&str>) {
         self.source_app = name
             .filter(|name| !name.trim().is_empty())
@@ -75,6 +76,9 @@ impl ClipboardFilters {
         } else {
             self.type_filters.push(type_name.to_string());
         }
+    }
+    pub fn remove_type(&mut self, type_name: &str) {
+        self.type_filters.retain(|t| t != type_name);
     }
 
     /// Set keyword search filter
@@ -104,7 +108,7 @@ impl ClipboardFilters {
 
     /// Check if a specific type filter is active
     pub fn is_type_active(&self, type_name: &str) -> bool {
-        self.type_filters.iter().any(|t| t == type_name)
+        self.type_filters.is_empty() || self.type_filters.iter().any(|t| t == type_name)
     }
 
     /// Check if favorites filter is active
@@ -130,30 +134,6 @@ impl ClipboardFilters {
         self.keyword.is_some()
     }
 
-    /// Toggle a tag filter on/off
-    pub fn toggle_tag(&mut self, tag_id: i64) {
-        if let Some(pos) = self.tag_ids.iter().position(|&t| t == tag_id) {
-            self.tag_ids.remove(pos);
-        } else {
-            self.tag_ids.push(tag_id);
-        }
-    }
-
-    /// Clear all tag filters (keeps other filter dimensions)
-    pub fn clear_tag_filters(&mut self) {
-        self.tag_ids.clear();
-    }
-
-    /// Toggle tag match mode between OR and AND
-    pub fn toggle_tag_mode(&mut self) {
-        self.tag_match_all = !self.tag_match_all;
-    }
-
-    /// Current tag match mode (true = AND)
-    pub fn is_tag_match_all(&self) -> bool {
-        self.tag_match_all
-    }
-
     /// Build SQL WHERE clause and params for database queries.
     /// Returns (sql_fragment, params) where sql_fragment may be empty string if no filters.
     pub fn db_where(&self) -> (String, Vec<rusqlite::types::Value>) {
@@ -176,25 +156,6 @@ impl ClipboardFilters {
         }
 
         // Tag filter — OR: item has any selected tag; AND: item has all selected tags
-        if !self.tag_ids.is_empty() {
-            let ph: Vec<&str> = self.tag_ids.iter().map(|_| "?").collect();
-            if self.tag_match_all {
-                conditions.push(format!(
-                    "id IN (SELECT item_id FROM item_tags WHERE tag_id IN ({}) GROUP BY item_id HAVING COUNT(DISTINCT tag_id) = {})",
-                    ph.join(","),
-                    self.tag_ids.len()
-                ));
-            } else {
-                conditions.push(format!(
-                    "id IN (SELECT item_id FROM item_tags WHERE tag_id IN ({}))",
-                    ph.join(",")
-                ));
-            }
-            for id in &self.tag_ids {
-                params.push((*id).into());
-            }
-        }
-
         // --- Type filter — each key maps to a specific DB predicate ---
         // Keys "link", "path", "color", "contact" filter on meta_type;
         // others filter on content_type (with plain_text excluding sub-types).
@@ -202,19 +163,16 @@ impl ClipboardFilters {
             let mut type_conditions: Vec<String> = Vec::new();
             for t in &self.type_filters {
                 match t.as_str() {
-                    "plain_text" => {
+                    "plain_text" | "rich_text" => {
                         let excluded = SUBTYPE_EXCLUDE_FROM_PLAIN_TEXT
                             .iter()
                             .map(|s| format!("'{}'", s))
                             .collect::<Vec<_>>()
                             .join(",");
                         type_conditions.push(format!(
-                            "content_type = 'plain_text' AND meta_type NOT IN ({})",
+                            "(content_type = 'rich_text' OR (content_type = 'plain_text' AND meta_type NOT IN ({})))",
                             excluded
                         ));
-                    }
-                    "rich_text" => {
-                        type_conditions.push("content_type = 'rich_text'".to_string());
                     }
                     "image" => {
                         type_conditions.push("content_type = 'image'".to_string());
@@ -253,8 +211,46 @@ impl ClipboardFilters {
     }
 }
 
+/// In-memory counterpart of the main clipboard's type predicates.
+pub(crate) fn matches_type(item: &crate::core::types::ClipboardItem, key: &str) -> bool {
+    use crate::core::types::ContentType;
+    match key {
+        "rich_text" | "plain_text" => {
+            item.content_type == ContentType::RichText
+                || (item.content_type == ContentType::PlainText
+                    && !SUBTYPE_EXCLUDE_FROM_PLAIN_TEXT.contains(&item.meta_type.as_str()))
+        }
+        "image" => item.content_type == ContentType::Image,
+        "file" => item.content_type == ContentType::File,
+        "link" | "path" | "color" => item.meta_type == key,
+        "contact" => matches!(item.meta_type.as_str(), "email" | "phone" | "secret"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn all_types_are_active_until_an_explicit_subset_is_chosen() {
+        let mut filters = super::ClipboardFilters::default();
+        assert!(super::BUILTIN_TYPE_KEYS
+            .iter()
+            .all(|key| filters.is_type_active(key)));
+        assert!(filters.db_where().0.is_empty());
+        filters.toggle_type("image");
+        filters.toggle_type("file");
+        assert!(filters.is_type_active("image"));
+        assert!(filters.is_type_active("file"));
+        assert!(!filters.is_type_active("plain_text"));
+        let sql = filters.db_where().0;
+        assert!(sql.contains(" OR "));
+        assert!(!sql.contains("content_type = 'plain_text'"));
+        filters.toggle_type("image");
+        filters.toggle_type("file");
+        assert!(super::BUILTIN_TYPE_KEYS
+            .iter()
+            .all(|key| filters.is_type_active(key)));
+    }
     use super::ClipboardFilters;
     use crate::core::search::split_keyword_terms;
 

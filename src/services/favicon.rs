@@ -10,6 +10,105 @@ use std::time::Duration;
 
 use crate::core::paths::images_dir;
 
+/// Prefer the site's declared icon, then its own /favicon.ico. Network work
+/// runs only on the caller's background import worker.
+pub(crate) fn cache_site_favicon(page_url: &str) -> Option<String> {
+    use std::io::Read;
+    let page = url::Url::parse(page_url).ok()?;
+    if !matches!(page.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = cache_path(page_url)?;
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout_read(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .build();
+    let mut icons = Vec::new();
+    if let Ok(response) = agent.get(page_url).call() {
+        let base = url::Url::parse(response.get_url()).unwrap_or(page.clone());
+        let mut html = String::new();
+        let _ = response
+            .into_reader()
+            .take(131072)
+            .read_to_string(&mut html);
+        icons.extend(site_icon_urls(&base, &html));
+    }
+    if let Ok(icon) = page.join("/favicon.ico") {
+        icons.push(icon);
+    }
+    for icon in icons.into_iter().take(5) {
+        if !matches!(icon.scheme(), "http" | "https") {
+            continue;
+        }
+        let Ok(response) = agent.get(icon.as_str()).call() else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if response
+            .into_reader()
+            .take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > 2 * 1024 * 1024
+        {
+            continue;
+        }
+        let Ok(mut reader) =
+            image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()
+        else {
+            continue;
+        };
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        reader.limits(limits);
+        let Ok(image) = reader.decode() else {
+            continue;
+        };
+        let mut png = std::io::Cursor::new(Vec::new());
+        if image
+            .thumbnail(64, 64)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .is_ok()
+        {
+            return publish_favicon(&path, png.get_ref());
+        }
+    }
+    ensure_favicon_cached(page_url)
+}
+
+fn site_icon_urls(base: &url::Url, html: &str) -> Vec<url::Url> {
+    let links = regex::Regex::new(r"(?is)<link\b[^>]*>").unwrap();
+    let attributes =
+        regex::Regex::new(r#"(?is)\b(rel|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap();
+    links
+        .find_iter(html)
+        .filter_map(|link| {
+            let mut rel = None;
+            let mut href = None;
+            for attr in attributes.captures_iter(link.as_str()) {
+                let value = (2..=4)
+                    .find_map(|i| attr.get(i))
+                    .map(|m| m.as_str())
+                    .unwrap_or_default();
+                if attr[1].eq_ignore_ascii_case("rel") {
+                    rel = Some(value);
+                } else {
+                    href = Some(value);
+                }
+            }
+            if rel?.split_ascii_whitespace().any(|part| {
+                part.eq_ignore_ascii_case("icon") || part.eq_ignore_ascii_case("apple-touch-icon")
+            }) {
+                base.join(&href?.replace("&amp;", "&")).ok()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Set when a favicon cache file is published for the first time. A card reads
 /// its icon straight from that file, so the UI poll loop consumes this flag to
 /// repaint the lists that may show the newly available favicon.

@@ -91,71 +91,11 @@ pub struct PendingImageView {
     pub started_at: std::time::Instant,
 }
 
-/// User-defined tag with name and color
+/// Transient transfer metadata; never used as user-defined labels.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TagInfo {
-    pub id: i64,
-    #[serde(default)]
+pub struct TransferBadge {
     pub uid: String,
-    pub name: String,
-    pub color: String, // 6-digit uppercase hex, e.g. "FF5733"
-    #[serde(default)]
-    pub updated_at: String, // RFC3339, used for sync conflict resolution
-}
-
-/// 12 preset tag colors: (name, hex)
-pub fn tag_preset_colors() -> &'static [(&'static str, &'static str)] {
-    use crate::core::i18n;
-    if i18n::is_en() {
-        &[
-            ("Red", "#EF4444"),
-            ("Orange", "#F97316"),
-            ("Yellow", "#EAB308"),
-            ("Green", "#22C55E"),
-            ("Cyan", "#06B6D4"),
-            ("Blue", "#3B82F6"),
-            ("Indigo", "#6366F1"),
-            ("Purple", "#A855F7"),
-            ("Pink", "#EC4899"),
-            ("Gray", "#6B7280"),
-            ("Brown", "#92400E"),
-            ("Sky", "#0EA5E9"),
-        ]
-    } else {
-        &[
-            ("红色", "#EF4444"),
-            ("橙色", "#F97316"),
-            ("黄色", "#EAB308"),
-            ("绿色", "#22C55E"),
-            ("青色", "#06B6D4"),
-            ("蓝色", "#3B82F6"),
-            ("靛蓝", "#6366F1"),
-            ("紫色", "#A855F7"),
-            ("粉色", "#EC4899"),
-            ("灰色", "#6B7280"),
-            ("棕色", "#92400E"),
-            ("天蓝", "#0EA5E9"),
-        ]
-    }
-}
-
-/// Pick the next color from presets in round-robin order
-pub fn next_tag_color(index: usize) -> &'static str {
-    let colors = tag_preset_colors();
-    colors[index % colors.len()].1
-}
-
-/// Parse hex color "#EF4444" → (r, g, b)
-pub fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
-    let s = hex.strip_prefix('#')?;
-    if s.len() != 6 {
-        return None;
-    }
-    Some((
-        u8::from_str_radix(&s[0..2], 16).ok()?,
-        u8::from_str_radix(&s[2..4], 16).ok()?,
-        u8::from_str_radix(&s[4..6], 16).ok()?,
-    ))
+    pub updated_at: String,
 }
 
 /// Paste format preference for custom hotkeys.
@@ -191,7 +131,7 @@ pub struct ClipboardItem {
     pub source_app_name: String,
     pub source_app_icon: String, // base64-encoded PNG icon
     pub size: i64,               // byte count for files, char count for text
-    pub tags: Vec<TagInfo>,
+    pub transfer_badges: Vec<TransferBadge>,
     pub meta_type: String, // subtype: "" | "email" | "phone" | "markdown" | "html" | "link" | "path" | "color" | "secret" | "transfer"
     pub custom_hotkey: String,
     pub custom_hotkey_format: String,
@@ -381,6 +321,32 @@ pub fn is_image_extension(path: &str) -> bool {
 }
 
 impl ClipboardItem {
+    pub fn copy_preview(&self, max_text_chars: usize) -> Self {
+        Self {
+            id: self.id,
+            content_type: self.content_type,
+            full_text: self.full_text.chars().take(max_text_chars).collect(),
+            content_hash: self.content_hash,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            image_path: self.image_path.clone(),
+            image_width: self.image_width,
+            image_height: self.image_height,
+            rich_data: String::new(),
+            file_data: self.file_data.clone(),
+            is_favorite: self.is_favorite,
+            note: String::new(),
+            source_app_name: self.source_app_name.clone(),
+            source_app_icon: String::new(),
+            size: self.size,
+            transfer_badges: Vec::new(),
+            meta_type: self.meta_type.clone(),
+            custom_hotkey: self.custom_hotkey.clone(),
+            custom_hotkey_format: self.custom_hotkey_format.clone(),
+            existence_observed_at: self.existence_observed_at.clone(),
+        }
+    }
+
     pub fn new_text(
         id: i64,
         text: &str,
@@ -412,7 +378,7 @@ impl ClipboardItem {
             source_app_name: app_name,
             source_app_icon: icon,
             size: 0,
-            tags: Vec::new(),
+            transfer_badges: Vec::new(),
             meta_type: String::new(),
             custom_hotkey: String::new(),
             custom_hotkey_format: String::new(),
@@ -449,7 +415,7 @@ impl ClipboardItem {
             source_app_name: app_name,
             source_app_icon: icon,
             size: 0,
-            tags: Vec::new(),
+            transfer_badges: Vec::new(),
             meta_type: String::new(),
             custom_hotkey: String::new(),
             custom_hotkey_format: String::new(),
@@ -486,7 +452,7 @@ impl ClipboardItem {
             source_app_name: app_name,
             source_app_icon: icon,
             size,
-            tags: Vec::new(),
+            transfer_badges: Vec::new(),
             meta_type: String::new(),
             custom_hotkey: String::new(),
             custom_hotkey_format: String::new(),
@@ -1052,6 +1018,23 @@ pub fn mask_sensitive_preview(text: &str, meta_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_preview_does_not_duplicate_large_rich_payloads_or_source_icons() {
+        let mut item = ClipboardItem::new_text(
+            7,
+            &"long preview text".repeat(100),
+            ContentType::RichText,
+            None,
+            Some(&RichData { html: Some("<p>large clipboard html</p>".repeat(1000)), ..Default::default() }),
+        );
+        item.source_app_icon = "i".repeat(128 * 1024);
+        let preview = item.copy_preview(256);
+        assert_eq!(preview.full_text.chars().count(), 256);
+        assert!(preview.rich_data.is_empty());
+        assert!(preview.source_app_icon.is_empty());
+        assert_eq!(preview.content_hash, item.content_hash);
+    }
 
     #[test]
     fn blank_file_data_json_returns_default() {

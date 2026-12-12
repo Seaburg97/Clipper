@@ -361,6 +361,17 @@ fn send_paste_keystroke(shortcut: &PasteShortcut) {
     }
 }
 
+/// Prevent a consumed Alt shortcut from subsequently activating the foreground
+/// application's menu when the physical Alt key is released.
+#[cfg(target_os = "windows")]
+pub(super) fn mask_alt_menu() {
+    let mut inputs: [INPUT; 2] = unsafe { std::mem::zeroed() };
+    // VK_E8 is unassigned: it cancels Alt's menu gesture without typing text.
+    set_key_input(&mut inputs[0], 0xe8, false);
+    set_key_input(&mut inputs[1], 0xe8, true);
+    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
+}
+
 #[cfg(target_os = "windows")]
 fn set_key_input(input: &mut INPUT, vk: u16, key_up: bool) {
     input.r#type = INPUT_KEYBOARD;

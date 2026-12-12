@@ -35,17 +35,6 @@ pub const MAX_CONFIG_SNAPSHOT_BYTES: u64 = 1_048_576;
 /// Current schema version produced by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
-/// Known built-in copy sound file names — must match [`crate::services::copy_sound::SOUND_LIST`].
-/// Embedded in the binary, so every Clippi build carries the same set.
-const VALID_COPY_SOUND_FILES: &[&str] = &[
-    "copy_penclick.wav",
-    "copy_kacha.wav",
-    "copy_clack.wav",
-    "copy_mechkb.wav",
-    "copy_blip.wav",
-    "copy_bubble.wav",
-];
-
 /// Upper bound for `max_items` accepted from a cloud snapshot (0 = unlimited).
 /// Loose enough for any real history, tight enough to reject absurd values
 /// that would pin an unbounded amount of data on the receiving device.
@@ -156,7 +145,6 @@ pub struct PortableSettingsV1 {
         skip_serializing_if = "Option::is_none"
     )]
     pub theme_color: Option<String>,
-    pub language: String,
     pub auto_hide: bool,
     pub silent_start: bool,
     pub window_position_mode: String,
@@ -170,12 +158,6 @@ pub struct PortableSettingsV1 {
     )]
     pub confirm_delete: Option<bool>,
     pub always_reset_to_clipboard: bool,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub quick_window_sync_filters: Option<bool>,
     // Outer None = absent in an older snapshot; Some(None) = system/default size.
     #[serde(
         default,
@@ -257,6 +239,8 @@ pub struct PortableSettingsV1 {
     // ── Sync Policy ──
     pub sync_interval_secs: u64,
     pub sync_auto_enabled: bool,
+    #[serde(default)]
+    pub sync_on_startup: bool,
     pub sync_favorites_only: bool,
     pub sync_include_images: bool,
     pub sync_compress_images: bool,
@@ -264,9 +248,7 @@ pub struct PortableSettingsV1 {
     // ── Transfer Station Policy ──
     pub transfer_station_enabled: bool,
     pub transfer_retention_days: u32,
-
     // ── Updates ──
-    pub auto_check_updates: bool,
 }
 
 /// Preserve field presence, including an explicit null for a nullable setting.
@@ -363,7 +345,6 @@ impl PortableSettingsV1 {
         Self {
             theme: settings.theme.clone(),
             theme_color: Some(settings.theme_color.clone()),
-            language: settings.language.clone(),
             auto_hide: settings.auto_hide,
             silent_start: settings.silent_start,
             window_position_mode: settings.window_position_mode.clone(),
@@ -372,7 +353,6 @@ impl PortableSettingsV1 {
             clear_search_on_show: settings.clear_search_on_show,
             confirm_delete: Some(settings.confirm_delete),
             always_reset_to_clipboard: settings.always_reset_to_clipboard,
-            quick_window_sync_filters: Some(settings.quick_window_sync_filters),
             font_size_scale: Some(settings.font_size_scale),
             font_size_level: Some(settings.font_size_level.clone()),
 
@@ -404,14 +384,13 @@ impl PortableSettingsV1 {
 
             sync_interval_secs: settings.sync_interval_secs,
             sync_auto_enabled: settings.sync_auto_enabled,
+            sync_on_startup: settings.sync_on_startup,
             sync_favorites_only: settings.sync_favorites_only,
             sync_include_images: settings.sync_include_images,
             sync_compress_images: settings.sync_compress_images,
 
             transfer_station_enabled: settings.transfer_station_enabled,
             transfer_retention_days: settings.transfer_retention_days,
-
-            auto_check_updates: settings.auto_check_updates,
         }
     }
 
@@ -428,7 +407,6 @@ impl PortableSettingsV1 {
         if let Some(value) = &self.theme_color {
             result.theme_color = value.clone();
         }
-        result.language = self.language.clone();
         result.auto_hide = self.auto_hide;
         result.silent_start = self.silent_start;
         result.window_position_mode = self.window_position_mode.clone();
@@ -439,9 +417,6 @@ impl PortableSettingsV1 {
             result.confirm_delete = value;
         }
         result.always_reset_to_clipboard = self.always_reset_to_clipboard;
-        if let Some(value) = self.quick_window_sync_filters {
-            result.quick_window_sync_filters = value;
-        }
         if let Some(value) = self.font_size_scale {
             result.font_size_scale = value;
         }
@@ -495,6 +470,7 @@ impl PortableSettingsV1 {
         // ── Sync Policy ──
         result.sync_interval_secs = self.sync_interval_secs;
         result.sync_auto_enabled = self.sync_auto_enabled;
+        result.sync_on_startup = self.sync_on_startup;
         result.sync_favorites_only = self.sync_favorites_only;
         result.sync_include_images = self.sync_include_images;
         result.sync_compress_images = self.sync_compress_images;
@@ -504,7 +480,6 @@ impl PortableSettingsV1 {
         result.transfer_retention_days = self.transfer_retention_days;
 
         // ── Updates ──
-        result.auto_check_updates = self.auto_check_updates;
 
         result
     }
@@ -543,14 +518,6 @@ impl PortableSettingsV1 {
             )));
         }
 
-        // language
-        if !["", "zh_CN", "en"].contains(&self.language.as_str()) {
-            return Err(ConfigSyncError::InvalidFieldValue(format!(
-                "unknown language: {}",
-                self.language
-            )));
-        }
-
         // window_position_mode
         if !["center", "follow", "remember"].contains(&self.window_position_mode.as_str()) {
             return Err(ConfigSyncError::InvalidFieldValue(format!(
@@ -570,7 +537,10 @@ impl PortableSettingsV1 {
         // copy_sound_file — every sound is embedded in the binary, so the
         // value must be one of the known files. Unknown values reject the
         // whole snapshot.
-        if !VALID_COPY_SOUND_FILES.contains(&self.copy_sound_file.as_str()) {
+        if !crate::services::copy_sound::SOUND_LIST
+            .iter()
+            .any(|(filename, _, _)| *filename == self.copy_sound_file.as_str())
+        {
             return Err(ConfigSyncError::InvalidFieldValue(format!(
                 "unknown copy sound file: {}",
                 self.copy_sound_file
@@ -728,7 +698,6 @@ mod tests {
             "sync_compress_images": false,
             "transfer_station_enabled": false,
             "transfer_retention_days": 3,
-            "auto_check_updates": true
         })
     }
 
@@ -749,7 +718,6 @@ mod tests {
     fn added_preferences_roundtrip_and_apply_explicit_false() {
         let source = AppSettings {
             theme_color: "system".into(),
-            quick_window_sync_filters: false,
             font_size_scale: Some(1.225),
             font_size_level: "large".into(),
             search_favorites_first: true,
@@ -768,7 +736,6 @@ mod tests {
         };
         let result = parsed.settings.apply_to(&target);
         assert_eq!(result.theme_color, "system");
-        assert!(!result.quick_window_sync_filters);
         assert_eq!(result.font_size_scale, source.font_size_scale);
         assert_eq!(result.font_size_level, "large");
         assert!(result.search_favorites_first);
@@ -787,7 +754,6 @@ mod tests {
         let parsed = ConfigSnapshot::from_slice(&data).unwrap();
         let current = AppSettings {
             theme_color: "system".into(),
-            quick_window_sync_filters: false,
             font_size_scale: Some(1.3),
             font_size_level: "xlarge".into(),
             search_favorites_first: true,
@@ -800,10 +766,6 @@ mod tests {
         let result = parsed.settings.apply_to(&current);
         assert_eq!(result.theme, "dark");
         assert_eq!(result.theme_color, current.theme_color);
-        assert_eq!(
-            result.quick_window_sync_filters,
-            current.quick_window_sync_filters
-        );
         assert_eq!(result.font_size_scale, current.font_size_scale);
         assert_eq!(result.font_size_level, current.font_size_level);
         assert_eq!(
@@ -853,7 +815,6 @@ mod tests {
             ("paste_click_mode", serde_json::json!("triple_click")),
             ("record_images", serde_json::Value::Null),
             ("record_files", serde_json::json!("false")),
-            ("quick_window_sync_filters", serde_json::Value::Null),
             ("search_favorites_first", serde_json::json!(1)),
             ("filter_foreign_paths", serde_json::json!([])),
         ] {
@@ -912,7 +873,6 @@ mod tests {
             device_name: String::new(),
             last_sync_at: String::new(),
             last_item_count: 0,
-            last_tag_count: 0,
             sync_interval_secs: None,
             webdav_url: String::new(),
             webdav_root_url: String::new(),
@@ -1233,7 +1193,6 @@ mod tests {
                 device_name: String::new(),
                 last_sync_at: String::new(),
                 last_item_count: 0,
-                last_tag_count: 0,
                 sync_interval_secs: None,
                 webdav_url: String::new(),
                 webdav_root_url: String::new(),

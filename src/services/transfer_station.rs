@@ -140,6 +140,7 @@ static ORIGINAL_FILE_HASH_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedFileHash>
 #[derive(Debug, Clone)]
 pub enum TransferCommand {
     Refresh,
+    #[allow(dead_code)] // Retained for the clipboard upload action when it is exposed again.
     Upload {
         source_path: String,
         file_name: String,
@@ -232,7 +233,9 @@ impl GpuiTransferService {
     pub fn reload_from_settings(&mut self, settings: &AppSettings) {
         let next_db_path = settings.resolve_db_path();
         let db_key = next_db_path.to_string_lossy().into_owned();
-        let selected = selected_backend(settings);
+        // This build replaces remote transfers with the local file shelf.
+        // Never initialize a cloud backend from legacy persisted settings.
+        let selected: Option<&BackendConfig> = None;
         let next_key = selected
             .and_then(|config| {
                 serde_json::to_string(&(
@@ -379,6 +382,7 @@ impl GpuiTransferService {
             .unwrap_or_else(crate::services::backends::local_folder::hostname);
 
         std::thread::spawn(move || {
+            let _wake = crate::services::poll_loop::WakeOnDrop;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_command(
                     backend.as_ref(),
@@ -419,6 +423,7 @@ impl GpuiTransferService {
                 }
             };
             running.store(false, Ordering::Release);
+            crate::services::poll_loop::wake();
 
             // Local content matching can touch slow or offline paths and hash large
             // files. Publish the manifest first, then fill ordinary-file markers
@@ -1297,7 +1302,7 @@ fn upsert_transfer_item(
         source_app_name: String::new(),
         source_app_icon: String::new(),
         size: entry.size as i64,
-        tags: Vec::new(),
+        transfer_badges: Vec::new(),
         meta_type: "transfer".to_string(),
         custom_hotkey: String::new(),
         custom_hotkey_format: String::new(),
@@ -1392,7 +1397,7 @@ fn transfer_clipboard_item(entry: &ManifestEntry, local_path: &str) -> Clipboard
         source_app_name: String::new(),
         source_app_icon: String::new(),
         size: entry.size as i64,
-        tags: Vec::new(),
+        transfer_badges: Vec::new(),
         meta_type: "transfer".to_string(),
         custom_hotkey: String::new(),
         custom_hotkey_format: String::new(),
@@ -1904,7 +1909,7 @@ mod tests {
             source_app_name: String::new(),
             source_app_icon: String::new(),
             size: contents.len() as i64,
-            tags: Vec::new(),
+            transfer_badges: Vec::new(),
             meta_type: String::new(),
             custom_hotkey: String::new(),
             custom_hotkey_format: String::new(),

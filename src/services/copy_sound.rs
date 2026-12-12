@@ -19,38 +19,49 @@ use std::time::{Duration, Instant};
 
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 
-/// Embedded WAV sound effects (short, subtle click/pop sounds).
-const SOUND_PENCLICK: &[u8] = include_bytes!("../../assets/copy_penclick.wav");
-const SOUND_KACHA: &[u8] = include_bytes!("../../assets/copy_kacha.wav");
-const SOUND_BLIP: &[u8] = include_bytes!("../../assets/copy_blip.wav");
-const SOUND_BUBBLE: &[u8] = include_bytes!("../../assets/copy_bubble.wav");
-const SOUND_CLACK: &[u8] = include_bytes!("../../assets/copy_clack.wav");
-const SOUND_MECHKB: &[u8] = include_bytes!("../../assets/copy_mechkb.wav");
-
-/// Ordered list of available sound files (filename, display key).
-pub const SOUND_LIST: &[(&str, &str)] = &[
-    ("copy_penclick.wav", "按动笔"),
-    ("copy_kacha.wav", "咔嚓"),
-    ("copy_clack.wav", "清脆键盘"),
-    ("copy_mechkb.wav", "机械键盘"),
-    ("copy_blip.wav", "小啾啾"),
-    ("copy_bubble.wav", "泡泡"),
+/// Ordered sound registry (filename, display name, embedded WAV data).
+pub const SOUND_LIST: &[(&str, &str, &[u8])] = &[
+    (
+        "copy_penclick.wav",
+        "按动笔",
+        include_bytes!("../../assets/copy_penclick.wav"),
+    ),
+    (
+        "copy_kacha.wav",
+        "咔嚓",
+        include_bytes!("../../assets/copy_kacha.wav"),
+    ),
+    (
+        "copy_clack.wav",
+        "清脆键盘",
+        include_bytes!("../../assets/copy_clack.wav"),
+    ),
+    (
+        "copy_mechkb.wav",
+        "机械键盘",
+        include_bytes!("../../assets/copy_mechkb.wav"),
+    ),
+    (
+        "copy_blip.wav",
+        "小啾啾",
+        include_bytes!("../../assets/copy_blip.wav"),
+    ),
+    (
+        "copy_bubble.wav",
+        "泡泡",
+        include_bytes!("../../assets/copy_bubble.wav"),
+    ),
 ];
 
 /// Default sound file.
-pub const DEFAULT_SOUND: &str = "copy_penclick.wav";
+pub const DEFAULT_SOUND: &str = SOUND_LIST[0].0;
 
 /// Look up embedded sound data by filename.
 fn get_sound_data(filename: &str) -> Option<&'static [u8]> {
-    match filename {
-        "copy_penclick.wav" => Some(SOUND_PENCLICK),
-        "copy_kacha.wav" => Some(SOUND_KACHA),
-        "copy_blip.wav" => Some(SOUND_BLIP),
-        "copy_bubble.wav" => Some(SOUND_BUBBLE),
-        "copy_clack.wav" => Some(SOUND_CLACK),
-        "copy_mechkb.wav" => Some(SOUND_MECHKB),
-        _ => None,
-    }
+    SOUND_LIST
+        .iter()
+        .find(|(name, _, _)| *name == filename)
+        .map(|(_, _, data)| *data)
 }
 
 /// Timestamp of the last sound playback. Used for debouncing —

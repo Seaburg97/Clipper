@@ -1,6 +1,7 @@
 # Build artifacts
 target/
 dist/
+dist-local/
 
 # Runtime data
 *.db
@@ -32,3 +33,5 @@ assets/fonts/iconfont.ttf.orig
 assets/fonts/iconfont.ttf.bak
 docs/POST.md
 .env
+
+/.build-cache/

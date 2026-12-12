@@ -17,30 +17,28 @@ use gpui::*;
 
 use crate::core::data_operation::{DataOperationGuard, DataOperationState};
 use crate::core::frontend::{
-    clamp_to_work_area, PositionMode, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, PANEL_OFFSET_X,
-    SUPPRESS_DURATION_MS,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, PANEL_OFFSET_X, PositionMode,
+    SUPPRESS_DURATION_MS, clamp_to_work_area,
 };
 use crate::core::i18n_keys::I18nKey;
-use crate::platform::focus::{start_focus_watcher, FocusWatcher};
+use crate::platform::focus::{FocusWatcher, start_focus_watcher};
 use crate::platform::hotkey::{
-    create_hotkey_listener, hotkey_display, HotkeyEvent, HotkeyListener, HotkeyRecordingPress,
-    QuickAction,
+    HotkeyEvent, HotkeyListener, HotkeyRecordingPress, QuickAction, create_hotkey_listener,
+    hotkey_display,
 };
 use crate::platform::keyboard_hook::{self, QuickKey};
 use crate::platform::monitor;
 use crate::platform::tray::{TrayAction, TrayManager};
-#[cfg(target_os = "windows")]
-use crate::platform::windows_hotkeys;
 use crate::services::config_sync::{ConfigSyncResult, ConfigSyncService};
 use crate::services::gpui_clipboard::GpuiClipboardService;
 use crate::services::gpui_sync::GpuiSyncService;
 use crate::services::transfer_station::GpuiTransferService;
-use crate::services::update;
+
 use crate::state::app::AppState;
 #[cfg(target_os = "macos")]
 use crate::ui::quick_paste::QUICK_WINDOW_CORNER_RADIUS;
 use crate::ui::quick_paste::{
-    quick_window_height, QuickPasteEvent, QuickPasteView, QUICK_WINDOW_WIDTH,
+    QuickPasteEvent, QuickPasteView, quick_window_size,
 };
 
 /// Shared foreground app name for cross-service coordination.
@@ -199,65 +197,6 @@ static IN_MOVE_OPERATION: AtomicBool = AtomicBool::new(false);
 /// popups, shifting the client origin.  The returned offsets let the caller
 /// compensate the window position so the rendered content lands at the
 /// intended screen coordinates.
-#[cfg(target_os = "windows")]
-fn quick_outer_size_for_client(
-    hwnd: *mut std::ffi::c_void,
-    client_width: i32,
-    client_height: i32,
-) -> (i32, i32, i32, i32) {
-    // ^ (outer_width, outer_height, client_left_offset, client_top_offset)
-    use windows_sys::Win32::Foundation::{GetLastError, POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
-
-    let mut window_rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let mut client_rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    // SAFETY: `hwnd` is the quick window owned by this process and both APIs
-    // only write to the provided stack-allocated RECT values.
-    let measured = unsafe {
-        GetWindowRect(hwnd, &mut window_rect) != 0 && GetClientRect(hwnd, &mut client_rect) != 0
-    };
-    if !measured {
-        log::warn!(
-            "quick window frame measurement failed: win32 error {}",
-            unsafe { GetLastError() }
-        );
-        return (client_width, client_height, 0, 0);
-    }
-
-    let frame_width =
-        ((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left)).max(0);
-    let frame_height =
-        ((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top)).max(0);
-
-    // Measure where the client origin sits on screen relative to the window
-    // origin.  On the first call (window still hidden) the offset is typically
-    // (0,0); after `WM_NCCALCSIZE` has run it reflects the actual insets.
-    // SAFETY: `hwnd` is our window; `ClientToScreen` writes to stack POINT.
-    let mut client_origin = POINT { x: 0, y: 0 };
-    let left_offset = unsafe { ClientToScreen(hwnd, &mut client_origin) }
-        .checked_sub(1) // 0 means failure
-        .map(|_| (client_origin.x - window_rect.left).max(0))
-        .unwrap_or(0);
-    let top_offset = (client_origin.y - window_rect.top).max(0);
-
-    (
-        client_width + frame_width,
-        client_height + frame_height,
-        left_offset,
-        top_offset,
-    )
-}
 
 /// Move and size the quick window without holding GPUI's application borrow.
 ///
@@ -269,6 +208,7 @@ fn position_quick_window_windows(
     hwnd: isize,
     x: i32,
     y: i32,
+    quick_w: f32,
     quick_h: f32,
     scale: f32,
     compensate_client_offset: bool,
@@ -280,10 +220,10 @@ fn position_quick_window_windows(
         return;
     }
 
-    let client_w = (QUICK_WINDOW_WIDTH * scale) as i32;
+    let client_w = (quick_w * scale) as i32;
     let client_h = (quick_h * scale) as i32;
     let (win_w, win_h, left_offset, top_offset) =
-        quick_outer_size_for_client(hwnd, client_w, client_h);
+        crate::platform::quick_window::outer_size_for_client(hwnd, client_w, client_h);
     let (left_offset, top_offset) = if compensate_client_offset {
         (left_offset, top_offset)
     } else {
@@ -363,8 +303,9 @@ pub enum WindowManagerEvent {
     /// Pin state changed (unpinned on hotkey show, or toggled by titlebar).
     PinnedChanged(bool),
     /// Tray menu "Settings" clicked — switch to settings view.
-    /// TODO: Implement when settings panel GPUI migration is complete.
     OpenSettings,
+    /// Open an item's normal clipboard context menu from a transient preview.
+    OpenToastItemMenu(crate::core::types::ClipboardItem),
     /// Hotkey recording completed (success or error) — RootView should
     /// notify SettingsPanel to re-render with updated hotkey / recording state.
     HotkeyRecordingComplete,
@@ -390,12 +331,7 @@ pub enum WindowManagerEvent {
     /// Main window DPI changed — RootView should force a re-render.
     #[cfg(target_os = "windows")]
     DpiChanged,
-    /// Open settings and switch to the version tab.
-    OpenVersionSettings,
-    /// An update is available — RootView should show a notification toast.
-    UpdateAvailable,
-    /// Update progress changed — RootView should refresh toast / settings page.
-    UpdateProgress(update::UpdatePhase),
+    /// A background bitmap paste completed.
     BitmapPasteFinished,
     /// A background data maintenance task completed or failed.
     DataMaintenanceToast(String),
@@ -403,12 +339,6 @@ pub enum WindowManagerEvent {
     /// Reset RootView to clipboard history page (when always_reset_to_clipboard is on).
     ResetToClipboard,
     ResetSourceFilter,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UpdateCheckMode {
-    Manual,
-    Scheduled,
 }
 
 fn cleanup_marker_for_interval(interval: &str, today: chrono::NaiveDate) -> String {
@@ -438,15 +368,10 @@ fn transfer_cleanup_due(
     transfer_available && retention_cleanup_due(retention_days, last_date, today)
 }
 
-/// Non-persistent runtime status for the Win+V takeover feature (Windows only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum WinVTakeoverStatus {
-    Disabled,
-    RegistryUpdateRequired,
-    HotkeyUnavailable,
-    Active,
-    RegistryError,
+/// Tray positioning does not change navigation semantics. Explicit destinations
+/// always take precedence over the user's ordinary-summon page preference.
+fn reset_home_for_main_show(enabled: bool, directed_navigation: bool) -> bool {
+    enabled && !directed_navigation
 }
 
 /// Master switch for macOS hidden-surface compaction (doc §8.3 rollback).
@@ -481,6 +406,7 @@ struct MacosCompactedWindowState {
 pub struct WindowManager {
     // --- Window state ---
     position_mode: PositionMode,
+    ball_centered_show: bool,
     /// When true, the next `calculate_position()` forces "remember" mode.
     /// Set by tray actions so the window opens at the last-saved position
     /// instead of following the cursor (which is near the tray at the screen edge).
@@ -493,15 +419,6 @@ pub struct WindowManager {
 
     // --- Platform resources ---
     hotkey: Option<Box<dyn HotkeyListener>>,
-    /// Runtime status for Win+V takeover (Windows only).
-    win_v_takeover_status: WinVTakeoverStatus,
-    /// Timestamp of last periodic registry re-check for Win+V takeover.
-    #[cfg(target_os = "windows")]
-    last_win_v_recheck: Option<Instant>,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    sidebar_attachment: Option<std::rc::Rc<crate::platform::tag_window::Attachment>>,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    sidebar_allowed: bool,
     focus_watcher: Option<FocusWatcher>,
     foreground_app_name: ForegroundAppName,
 
@@ -530,11 +447,10 @@ pub struct WindowManager {
     recording_item_hotkey_id: Option<i64>,
     /// Paste format selected during per-item hotkey recording.
     recording_item_hotkey_format: Option<String>,
-    /// When Some(slot), recording a latest-N hotkey for this slot (0-9).
-    recording_latest_slot: Option<usize>,
 
     // --- Dependencies ---
     state: Entity<AppState>,
+    station_windows: Option<super::station_windows::StationWindows>,
     clipboard_service: GpuiClipboardService,
     sync_service: GpuiSyncService,
     transfer_service: GpuiTransferService,
@@ -544,6 +460,8 @@ pub struct WindowManager {
     hwnd: isize,
     #[cfg(target_os = "windows")]
     last_system_dpi: u32,
+    #[cfg(target_os = "windows")]
+    geometry_settle_until: Option<Instant>,
     #[cfg(target_os = "macos")]
     ns_window: isize,
     /// GPUI handle for the main window — needed to resize through the GPUI
@@ -579,11 +497,13 @@ pub struct WindowManager {
     /// Tracks the current mouse-button state so click-outside handling reacts
     /// once per press instead of repeatedly while a button is held.
     quick_mouse_down: bool,
+    quick_wait_for_mouse_release: bool,
     /// Prevents click-outside and hotkey toggle hides for a short period after
     /// the quick window is shown. This debounces double hotkey events arriving
     /// in the same poll tick and gives the async positioning task time to
     /// complete before the window can be dismissed.
     quick_suppress_until: Option<Instant>,
+    _work_subscription: Option<Subscription>,
     _quick_subscription: Option<Subscription>,
     #[cfg(target_os = "windows")]
     quick_hwnd: isize,
@@ -600,6 +520,12 @@ pub struct WindowManager {
     /// re-plug sequences never apply stale positions (04-spec C5).
     #[cfg(target_os = "windows")]
     topology_generation: u64,
+    #[cfg(target_os = "windows")]
+    display_restart_at: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    display_restart_started: bool,
+    #[cfg(target_os = "windows")]
+    display_metrics_snapshot: Option<Vec<(monitor::MonitorRect, u32, u32)>>,
     /// Keeps the in-flight async monitor-migration positioning tasks alive
     /// (dropping a `Task` cancels it). One slot per window — main and quick
     /// are never visible simultaneously.
@@ -629,12 +555,13 @@ pub struct WindowManager {
     /// Clippi window (quick popup, tag sidebar) can hold the focus for a moment.
     /// Auto-hide only fires once the loss persists, which is what "hide when the
     /// user left" means.
-    main_focus_lost_ticks: u8,
     /// Whether the panel has been the foreground window at least once since the
     /// current show. Auto-hide is a focus-*loss* behaviour; a panel that never
     /// gained focus (activation refused by the OS) must not be dismissed as if
     /// the user had moved on — that made the panel flash and vanish.
     main_foreground_since_show: bool,
+    #[cfg(target_os = "windows")]
+    main_action_topmost: bool,
     // --- System tray ---
     tray: Option<TrayManager>,
 
@@ -663,16 +590,6 @@ pub struct WindowManager {
     /// cannot fall between two ticks of the 200 ms service loop.
     _recording_poll_task: Option<Task<()>>,
 
-    // --- Update state ---
-    /// Pending update info from background check thread (consumed by poll loop).
-    pending_update: Arc<Mutex<Option<update::UpdateInfo>>>,
-    pending_download_info: Arc<Mutex<Option<update::UpdateInfo>>>,
-    /// Pending update phase from background download/install thread.
-    pending_update_phase: Arc<Mutex<update::UpdatePhase>>,
-    /// Result of the restart installer launch (consumed by poll_update).
-    pending_restart_result: Arc<Mutex<Option<Result<(), String>>>>,
-    /// True while the background GitHub release check is running.
-    update_check_running: Arc<AtomicBool>,
     /// Set by background cleanup when expired rows were removed and AppState should reload.
     pending_cleanup_refresh: Arc<AtomicBool>,
     /// Log-dedup for "cleanup refresh deferred because both windows are hidden".
@@ -687,7 +604,7 @@ pub struct WindowManager {
     pending_maintenance_result: Arc<Mutex<Option<DataMaintenanceResult>>>,
     /// When a maintenance job partially failed, retry no earlier than this
     /// instant (markers are not advanced on failure, so without a backoff
-    /// the 200ms poll loop would re-trigger the job immediately).
+    /// the event dispatcher would re-trigger the job immediately).
     maintenance_retry_after: Option<Instant>,
 
     // ── Config sync ──
@@ -702,6 +619,8 @@ impl WindowManager {
     /// Create the window manager and start all background services.
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let settings = state.read(cx).settings.clone();
+        let (initial_saved_w, initial_saved_h) =
+            crate::core::frontend::effective_window_size(&settings);
 
         // --- Hotkey is NOT created here — it's deferred via init_hotkey() ---
         // --- so the user can't trigger show_and_focus before GPUI has ---
@@ -729,9 +648,13 @@ impl WindowManager {
 
         // --- Initialize tray ---
         let tray = Some(TrayManager::new());
+        if let Some(tray) = &tray {
+            tray.set_visible(!settings.hide_tray_icon);
+        }
 
         let mut wm = Self {
             position_mode: PositionMode::from_str(&settings.window_position_mode),
+            ball_centered_show: false,
             tray_triggered: false,
             pinned: false,
             auto_hide: settings.auto_hide,
@@ -739,19 +662,12 @@ impl WindowManager {
             suppress_until: Some(Instant::now() + Duration::from_millis(SUPPRESS_DURATION_MS)),
             native_dialogs: Rc::default(),
             hotkey: None,
-            win_v_takeover_status: WinVTakeoverStatus::Disabled,
-            #[cfg(target_os = "windows")]
-            last_win_v_recheck: None,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            sidebar_attachment: None,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            sidebar_allowed: true,
             focus_watcher,
             foreground_app_name,
             saved_x: settings.saved_window_x,
             saved_y: settings.saved_window_y,
-            saved_w: settings.saved_window_width,
-            saved_h: settings.saved_window_height,
+            saved_w: initial_saved_w,
+            saved_h: initial_saved_h,
             geometry_dirty: false,
             geometry_last_change: None,
             geometry_retry_count: 0,
@@ -760,8 +676,8 @@ impl WindowManager {
             recording_paste_shortcut_app: None,
             recording_item_hotkey_id: None,
             recording_item_hotkey_format: None,
-            recording_latest_slot: None,
             state,
+            station_windows: None,
             clipboard_service,
             sync_service,
             transfer_service,
@@ -769,6 +685,8 @@ impl WindowManager {
             hwnd: 0,
             #[cfg(target_os = "windows")]
             last_system_dpi: 0,
+            #[cfg(target_os = "windows")]
+            geometry_settle_until: None,
             #[cfg(target_os = "macos")]
             ns_window: 0,
             #[cfg(target_os = "macos")]
@@ -793,7 +711,9 @@ impl WindowManager {
             quick_view: None,
             quick_visible: false,
             quick_mouse_down: false,
+            quick_wait_for_mouse_release: false,
             quick_suppress_until: None,
+            _work_subscription: None,
             _quick_subscription: None,
             #[cfg(target_os = "windows")]
             quick_hwnd: 0,
@@ -804,6 +724,12 @@ impl WindowManager {
             #[cfg(target_os = "windows")]
             topology_generation: 0,
             #[cfg(target_os = "windows")]
+            display_restart_at: None,
+            #[cfg(target_os = "windows")]
+            display_restart_started: false,
+            #[cfg(target_os = "windows")]
+            display_metrics_snapshot: monitor::display_metrics_snapshot(),
+            #[cfg(target_os = "windows")]
             _main_monitor_migration_task: None,
             #[cfg(target_os = "windows")]
             _quick_monitor_migration_task: None,
@@ -813,8 +739,9 @@ impl WindowManager {
             quick_guard_episode_logged: false,
             #[cfg(target_os = "windows")]
             main_inverse_guard_logged: false,
-            main_focus_lost_ticks: 0,
             main_foreground_since_show: false,
+            #[cfg(target_os = "windows")]
+            main_action_topmost: false,
             _poll_task: None,
             _main_show_task: None,
             main_show_pending: false,
@@ -822,11 +749,6 @@ impl WindowManager {
             #[cfg(target_os = "windows")]
             _quick_position_task: None,
             _recording_poll_task: None,
-            pending_update: Arc::new(Mutex::new(None)),
-            pending_download_info: Arc::new(Mutex::new(None)),
-            pending_update_phase: Arc::new(Mutex::new(update::UpdatePhase::Idle)),
-            pending_restart_result: Arc::new(Mutex::new(None)),
-            update_check_running: Arc::new(AtomicBool::new(false)),
             pending_cleanup_refresh: Arc::new(AtomicBool::new(false)),
             cleanup_refresh_deferred_logged: false,
             pending_cleanup_hotkey_unregister: Arc::new(Mutex::new(Vec::new())),
@@ -851,7 +773,8 @@ impl WindowManager {
             s.skip_next = skip_next;
         });
 
-        // --- Start the unified poll loop ---
+        wm._work_subscription = Some(cx.observe(&wm.state, |_, _, _| crate::services::poll_loop::wake()));
+        // Start event dispatch and scheduled maintenance.
         wm.start_poll_loop(cx);
 
         wm
@@ -860,16 +783,131 @@ impl WindowManager {
     // --- Poll loop ---
 
     fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
-        self._poll_task = Some(cx.spawn(async move |weak_self, cx| loop {
-            Timer::after(Duration::from_millis(
-                crate::services::poll_loop::POLL_INTERVAL_MS,
-            ))
-            .await;
-            let Some(this) = weak_self.upgrade() else {
-                break;
-            };
-            if this.update(cx, |wm, cx| wm.poll(cx)).is_err() {
-                break;
+        #[cfg(target_os = "windows")]
+        {
+            let receiver = crate::platform::station_ball::connect_actions();
+            cx.spawn(async move |weak, cx| {
+                while let Ok(action) = receiver.recv().await {
+                    if weak.update(cx, |wm, cx| {
+                        use crate::platform::station_ball::NativeEvent;
+                        match action {
+                            NativeEvent::Ball(action) => {
+                                wm.ball_centered_show = true;
+                                match action {
+                                    crate::core::ball_policy::BallAction::Main => {
+                                        wm.show_main_window(true, cx);
+                                        cx.emit(WindowManagerEvent::ResetToClipboard);
+                                    }
+                                    crate::core::ball_policy::BallAction::Station => wm.show_file_station(cx),
+                                    crate::core::ball_policy::BallAction::Favorites => wm.show_quick_window(cx),
+                                }
+                                wm.ball_centered_show = false;
+                            }
+                            NativeEvent::DisplayMetricsChanged => {
+                                let current = monitor::display_metrics_snapshot();
+                                let changed = current.as_ref().is_some_and(|current| {
+                                    wm.display_metrics_snapshot.as_ref() != Some(current)
+                                });
+                                if let Some(current) = current {
+                                    wm.display_metrics_snapshot = Some(current);
+                                }
+                                if changed && !wm.display_restart_started {
+                                    wm.display_restart_at = Some(
+                                        Instant::now() + Duration::from_millis(300),
+                                    );
+                                }
+                            }
+                            NativeEvent::ShelfGeometry { hwnd, width, height, position } => {
+                                if wm.station_windows.as_ref().is_some_and(|windows| windows.owns_shelf(hwnd)) {
+                                    let area = monitor::get_work_area_logical_size(position.0, position.1);
+                                    wm.state.update(cx, |state, _| {
+                                        if let Some((area_width, area_height)) = area {
+                                            state.settings.file_station_width =
+                                                crate::core::frontend::size_ratio(width, area_width)
+                                                    .unwrap_or(state.settings.file_station_width);
+                                            state.settings.file_station_height =
+                                                crate::core::frontend::size_ratio(height, area_height)
+                                                    .unwrap_or(state.settings.file_station_height);
+                                        }
+                                        state.settings.file_station_position = Some(position);
+                                        state.settings.save();
+                                    });
+                                }
+                            }
+                            NativeEvent::FavoritesResized { hwnd, width, height } => {
+                                let area = crate::platform::station_ball::rect(hwnd)
+                                    .and_then(|bounds| monitor::get_work_area_logical_size(bounds.left, bounds.top));
+                                wm.state.update(cx, |state, _| {
+                                    if let Some((area_width, area_height)) = area {
+                                        state.settings.favorites_width =
+                                            crate::core::frontend::size_ratio(width, area_width)
+                                                .unwrap_or(state.settings.favorites_width);
+                                        state.settings.favorites_height =
+                                            crate::core::frontend::size_ratio(height, area_height)
+                                                .unwrap_or(state.settings.favorites_height);
+                                    }
+                                    state.settings.save();
+                                });
+                                if let Some(view) = &wm.quick_view { view.update(cx, |_, cx| cx.notify()); }
+                            }
+                            NativeEvent::StationClosed(hwnd) => {
+                                if wm.station_windows.as_ref().is_some_and(|windows| windows.owns_shelf(hwnd)) {
+                                    if let Some(windows) = &mut wm.station_windows { windows.release_closed_shelf(cx); }
+                                    if !wm.visible && !wm.quick_visible { wm.release_memory(true, cx); }
+                                }
+                            }
+                            NativeEvent::ClearCopyQueue => {
+                                wm.state.update(cx, |state, cx| {
+                                    state.continuous_copy.clear();
+                                    crate::platform::clipboard::set_continuous_capture(false);
+                                    cx.notify();
+                                });
+                            }
+                            NativeEvent::ForegroundChanged => wm.check_main_focus(cx),
+                            NativeEvent::MainGeometryChanged => wm.capture_window_geometry(cx),
+                            NativeEvent::BallGeometry { hwnd, x, y, diameter } => {
+                                if let Some(windows) = &mut wm.station_windows {
+                                    let _ = diameter;
+                                    windows.save_ball_geometry(hwnd, x, y, cx);
+                                }
+                            }
+                            NativeEvent::PointerDown(x, y, left) => {
+                                if let Some(windows) = &wm.station_windows {
+                                    if !wm.native_dialogs.is_suppressed(Instant::now()) { windows.shelf_pointer_down(x, y); }
+                                }
+                                wm.main_pointer_down(x, y, cx);
+                                wm.quick_pointer_down(x, y, left, cx);
+                            },
+                            NativeEvent::PointerReleased => wm.quick_wait_for_mouse_release = false,
+                        }
+                        crate::services::poll_loop::wake();
+                    }).is_err() { break; }
+                }
+            }).detach();
+        }
+        let launches = crate::platform::launch::request_receiver();
+        cx.spawn(async move |weak, cx| {
+            while let Ok(target) = launches.recv().await {
+                if weak.update(cx, |wm, cx| wm.handle_launch_request(target, cx)).is_err() {
+                    break;
+                }
+            }
+        }).detach();
+        crate::platform::hotkey::install_event_wake();
+        crate::platform::tray::install_event_wake();
+        self._poll_task = Some(cx.spawn(async move |weak, cx| {
+            let mut next_tick = Instant::now()
+                + Duration::from_millis(crate::services::poll_loop::POLL_INTERVAL_MS);
+            loop {
+                crate::services::poll_loop::wait(Some(next_tick)).await;
+                if Instant::now() < next_tick {
+                    continue;
+                }
+                if weak.update(cx, |wm, cx| wm.poll(cx)).is_err() {
+                    break;
+                }
+                next_tick = Instant::now()
+                    + Duration::from_millis(crate::services::poll_loop::POLL_INTERVAL_MS);
             }
         }));
     }
@@ -877,27 +915,29 @@ impl WindowManager {
     /// Fast poll (16ms ≈ 60fps) for quick-action hotkeys when quick window is visible.
     /// Gives responsive keyboard navigation without the 200ms main poll delay.
     fn start_quick_poll(&mut self, cx: &mut Context<Self>) {
-        self._quick_poll_task = Some(cx.spawn(async move |weak_self, cx| loop {
-            Timer::after(Duration::from_millis(16)).await;
-            let Some(this) = weak_self.upgrade() else {
-                break;
-            };
-            let visible = this.update(cx, |wm, _cx| wm.quick_visible).unwrap_or(false);
-            if !visible {
-                break;
-            }
-            if this
-                .update(cx, |wm, cx| {
-                    wm.poll_hotkey(cx);
-                    wm.update_quick_type_shortcuts(cx);
-                    // Runs before the key batch so the Shift/Ctrl state the keys
-                    // are matched against is the freshest one in this tick.
-                    wm.poll_quick_click_outside(cx);
-                    wm.poll_quick_keys(cx);
-                })
-                .is_err()
-            {
-                break;
+        self._quick_poll_task = Some(cx.spawn(async move |weak_self, cx| {
+            loop {
+                Timer::after(Duration::from_millis(16)).await;
+                let Some(this) = weak_self.upgrade() else {
+                    break;
+                };
+                let visible = this.update(cx, |wm, _cx| wm.quick_visible).unwrap_or(false);
+                if !visible {
+                    break;
+                }
+                if this
+                    .update(cx, |wm, cx| {
+                        wm.poll_hotkey(cx);
+
+                        // Runs before the key batch so the Shift/Ctrl state the keys
+                        // are matched against is the freshest one in this tick.
+                        wm.poll_quick_click_outside(cx);
+                        wm.poll_quick_keys(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         }));
     }
@@ -918,16 +958,6 @@ impl WindowManager {
         }
     }
 
-    fn update_quick_type_shortcuts(&self, cx: &Context<Self>) {
-        let state = self.state.read(cx);
-        let count = if state.settings.alt_shortcuts_enabled {
-            super::filter_bar::visible_filter_types(&state.settings.type_filter_config).len()
-        } else {
-            0
-        };
-        keyboard_hook::set_type_shortcut_count(count);
-    }
-
     /// Apply one claimed key to the quick popup.
     fn handle_quick_key(&mut self, key: QuickKey, cx: &mut Context<Self>) {
         if !self.quick_visible {
@@ -936,34 +966,27 @@ impl WindowManager {
         let Some(view) = self.quick_view.clone() else {
             return;
         };
+        if view.read(cx).dialog_open {
+            return;
+        }
+        if view.read(cx).context_open() {
+            if matches!(key, QuickKey::Close) {
+                view.update(cx, |view, cx| view.close_context(cx));
+            }
+            return;
+        }
         match key {
             QuickKey::Previous => self.handle_quick_action(QuickAction::Previous, cx),
             QuickKey::Next => self.handle_quick_action(QuickAction::Next, cx),
             QuickKey::PreviousPage => self.handle_quick_action(QuickAction::PreviousPage, cx),
             QuickKey::NextPage => self.handle_quick_action(QuickAction::NextPage, cx),
-            QuickKey::PreviousAltMode => self.handle_quick_action(QuickAction::PreviousAltMode, cx),
-            QuickKey::NextAltMode => self.handle_quick_action(QuickAction::NextAltMode, cx),
             QuickKey::Paste => self.handle_quick_action(QuickAction::Paste, cx),
             QuickKey::PastePlain => self.handle_quick_action(QuickAction::PasteShift, cx),
-            QuickKey::PasteAdvanced => self.handle_quick_action(QuickAction::PasteCtrl, cx),
             QuickKey::Pick(slot) => self.handle_quick_action(QuickAction::Pick(slot), cx),
             QuickKey::PickPlain(slot) => {
                 let id = view.update(cx, |view, cx| view.select_visible_slot(slot, cx));
                 if let Some(id) = id {
                     self.quick_paste_plain(id, cx);
-                }
-            }
-            QuickKey::ToggleTypeFilter(slot) => {
-                let state = self.state.read(cx);
-                let key = super::filter_bar::type_filter_for_shortcut(
-                    &state.settings.type_filter_config,
-                    state.settings.alt_shortcuts_enabled,
-                    slot,
-                );
-                if let Some(key) = key {
-                    self.state
-                        .update(cx, |state, _cx| state.quick_toggle_type_filter(key));
-                    view.update(cx, |view, cx| view.reset_scroll(cx));
                 }
             }
             QuickKey::Close => {
@@ -990,27 +1013,75 @@ impl WindowManager {
     }
 
     fn start_recording_poll(&mut self, cx: &mut Context<Self>) {
-        self._recording_poll_task = Some(cx.spawn(async move |weak_self, cx| loop {
-            Timer::after(Duration::from_millis(16)).await;
-            let Some(this) = weak_self.upgrade() else {
-                break;
-            };
-            let recording = this
-                .update(cx, |wm, cx| {
-                    wm.poll_recording(cx);
-                    wm.hotkey
-                        .as_ref()
-                        .is_some_and(|hotkey| hotkey.is_recording())
-                })
-                .unwrap_or(false);
-            if !recording {
-                break;
+        self._recording_poll_task = Some(cx.spawn(async move |weak_self, cx| {
+            loop {
+                Timer::after(Duration::from_millis(16)).await;
+                let Some(this) = weak_self.upgrade() else {
+                    break;
+                };
+                let recording = this
+                    .update(cx, |wm, cx| {
+                        wm.poll_recording(cx);
+                        wm.hotkey
+                            .as_ref()
+                            .is_some_and(|hotkey| hotkey.is_recording())
+                    })
+                    .unwrap_or(false);
+                if !recording {
+                    break;
+                }
             }
         }));
     }
 
+    fn handle_launch_request(&mut self, target: crate::core::launch::Target, cx: &mut Context<Self>) {
+        use crate::core::launch::Target;
+        match target {
+            Target::Resume => self.show_and_focus(cx),
+            Target::Main => self.apply_main_toggle_from(true, cx),
+            Target::Station => self.show_file_station(cx),
+            Target::Favorites => self.apply_favorites_toggle(cx),
+            Target::PastePlain => self.paste_plain_from_clipboard(cx),
+            Target::ContinuousPaste => self.apply_continuous_paste(cx),
+            Target::Item(id) => {
+                if self.state.read(cx).db.get_by_id(id).ok().flatten()
+                    .is_some_and(|item| !item.custom_hotkey.is_empty())
+                {
+                    self.apply_item_hotkey(id, cx);
+                }
+            }
+            Target::CaptureUrl(url) => {
+                if let Some(panel) = &self.quick_view {
+                    panel.update(cx, |panel, cx| {
+                        panel.import_payload(crate::platform::station_drop::Payload::Text(url), cx);
+                    });
+                }
+            }
+        }
+    }
+
     fn poll(&mut self, cx: &mut Context<Self>) {
-        if crate::ui::theme::refresh_system_accent() {
+        #[cfg(target_os = "windows")]
+        if crate::platform::station_drag::active() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if !self.display_restart_started
+            && self.display_restart_at.is_some_and(|at| Instant::now() >= at)
+        {
+            self.display_restart_started = true;
+            self.display_restart_at = None;
+            log::info!("display DPI or resolution changed; restarting Clippi once");
+            self.do_restart(cx);
+            return;
+        }
+        if let Some(mut windows) = self.station_windows.take() {
+            windows.poll(cx);
+            self.station_windows = Some(windows);
+        }
+
+        let system_changed = crate::services::poll_loop::take_system_changed();
+        if system_changed && crate::ui::theme::refresh_system_accent() {
             cx.emit(WindowManagerEvent::SystemAccentChanged);
             if let Some(view) = &self.quick_view {
                 view.update(cx, |_, cx| cx.notify());
@@ -1021,13 +1092,13 @@ impl WindowManager {
             self.data_operation_observed = operation_active;
             cx.emit(WindowManagerEvent::DataOperationChanged);
         }
-        // --- 1. Hotkey press -> show window ---
         self.poll_hotkey(cx);
 
         // 2. Hotkey recording — check for completion
         self.poll_recording(cx);
 
         // --- 3. Hotkey blacklist — dynamic register/unregister ---
+        self.poll_focus(cx);
         self.poll_blacklist();
 
         // --- 3b. Clean up hotkeys for deleted items ---
@@ -1046,45 +1117,42 @@ impl WindowManager {
             cx.emit(WindowManagerEvent::ClipboardChanged);
         }
 
-        // 5. Focus / auto-hide logic (also updates foreground app info in AppState)
-        self.poll_focus(cx);
+
 
         // --- 6. Tray events ---
         self.poll_tray(cx);
 
-        // 7. Capture window geometry for persistence
+        // Windows geometry is captured by native move, resize and DPI events.
+        #[cfg(not(target_os = "windows"))]
         self.capture_window_geometry(cx);
         self.poll_geometry_flush(cx);
 
         // --- 7b. Monitor topology change detection (Windows, issue-75 C1) ---
-        // Periodic snapshot comparison inside the single 200 ms poll loop —
+        // Snapshot comparison after system events inside the shared event dispatcher —
         // no second UI polling loop. Reacts only to actual topology /
         // work-area changes; hidden windows stay hidden (C2).
         #[cfg(target_os = "windows")]
-        self.poll_monitor_topology(cx);
+        if system_changed { self.poll_monitor_topology(cx); }
 
         // --- 7c. Visibility guard (Windows, issue-75 v2 G1) ---
-        // Every tick, re-hide any window whose HWND was shown by an external
+        // After relevant events, re-hide any window whose HWND was shown by an external
         // path (GPUI display-change handling, system behavior, future paths)
         // while the Clippi state bit says hidden (G1–G6). Runs inside the
-        // single 200 ms poll loop — no second UI polling loop. A topology
+        // shared event dispatcher — no second UI polling loop. A topology
         // change detected in 7b is covered by the guard in the same tick.
         #[cfg(target_os = "windows")]
-        self.poll_visibility_guard(cx);
+        if system_changed { self.poll_visibility_guard(cx); }
 
         // --- 8. Cloud sync ---
         self.poll_sync(cx);
 
         // --- 9. Auto-update ---
-        self.poll_update(cx);
 
         // --- 10. Periodic cache cleanup ---
         self.poll_cleanup(cx);
 
-        self.poll_cleanup_refresh(cx);
-
-        // --- 10b. Collect maintenance job results ---
         self.poll_maintenance_result(cx);
+        self.poll_cleanup_refresh(cx);
 
         // --- 11. Transfer station status check ---
         self.poll_transfer(cx);
@@ -1094,19 +1162,16 @@ impl WindowManager {
             cx.emit(WindowManagerEvent::FileStatusChanged);
         }
 
-        // --- 13. Periodic Win+V takeover registry re-check (Windows only) ---
         #[cfg(target_os = "windows")]
-        self.periodic_win_v_recheck(cx);
-
+        if self.station_windows.is_some() && !self.state.read(cx).copied_previews.is_empty() {
+            crate::services::poll_loop::wake();
+        }
         // --- 14. Config sync results ---
         self.poll_config_sync(cx);
-
-        // --- 15. Working-set trim requested by a finished background checkpoint ---
-        // Runs here, on the UI thread and after the checkpoint thread is gone,
-        // so the process settles at the lowest working set the OS allows.
         if crate::platform::util::take_working_set_trim_request() {
             crate::platform::util::trim_process_working_set();
             log::info!("wm working set trim applied at=+{}ms", crate::startup_ms());
+            crate::platform::util::log_process_memory("working_set.after_trim");
         }
     }
 
@@ -1130,7 +1195,6 @@ impl WindowManager {
                 self.cleanup_refresh_deferred_logged = false;
                 self.state.update(cx, |state, _cx| {
                     state.reload_items();
-                    state.reload_tags();
                 });
                 cx.emit(WindowManagerEvent::ClipboardChanged);
             } else {
@@ -1338,6 +1402,7 @@ impl WindowManager {
         self.maintenance_job_running = true;
 
         std::thread::spawn(move || {
+            let _wake = crate::services::poll_loop::WakeOnDrop;
             let result = match crate::core::db::Database::open(&db_path.to_string_lossy()) {
                 Ok(db) => {
                     let stats = crate::core::cache_cleanup::run_cleanup_with_options(
@@ -1369,7 +1434,6 @@ impl WindowManager {
     pub fn request_clear_data(
         &mut self,
         include_favorites: bool,
-        include_tagged: bool,
         include_noted: bool,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1386,13 +1450,13 @@ impl WindowManager {
         self.maintenance_job_running = true;
 
         std::thread::spawn(move || {
+            let _wake = crate::services::poll_loop::WakeOnDrop;
             let result = match crate::core::db::Database::open(&db_path.to_string_lossy()) {
                 Ok(db) => {
                     // Clear clipboard history in a transaction.
                     let clear_result = match db.clear_clipboard_history(
                         &device_name,
                         include_favorites,
-                        include_tagged,
                         include_noted,
                     ) {
                         Ok(r) => r,
@@ -1669,62 +1733,19 @@ impl WindowManager {
             match event {
                 // Consumed above so a run of presses collapses to one intent.
                 HotkeyEvent::Main => {}
-                HotkeyEvent::Quick => {
-                    if self.quick_visible {
-                        // Debounce: ignore toggle-hide if the window was just
-                        // shown — a second hotkey event arriving in the same
-                        // poll tick must not immediately dismiss the popup.
-                        if self
-                            .quick_suppress_until
-                            .is_some_and(|until| Instant::now() <= until)
-                        {
-                            continue;
-                        }
-                        self.dismiss_quick_window(cx);
-                    } else {
-                        self.show_quick_window(cx);
-                    }
-                }
+                HotkeyEvent::Quick => self.apply_favorites_toggle(cx),
                 HotkeyEvent::QuickAction(action) => self.handle_quick_action(action, cx),
                 HotkeyEvent::PastePlain => self.paste_plain_from_clipboard(cx),
                 HotkeyEvent::CustomItem(item_id) => {
-                    // Dismiss quick window if visible.
-                    if self.quick_visible {
-                        self.dismiss_quick_window(cx);
+                    if item_id == crate::platform::hotkey::CONTINUOUS_PASTE_HOTKEY_ID {
+                        self.apply_continuous_paste(cx);
+                        continue;
                     }
-                    let state = self.state.clone();
-                    let format = state.read(cx).get_item_hotkey_format(item_id);
-                    state.update(cx, move |s, _cx| {
-                        Self::paste_item_with_format(s, item_id, format);
-                    });
-                }
-                HotkeyEvent::LatestItem(slot) => {
-                    if self.quick_visible {
-                        self.dismiss_quick_window(cx);
+                    if item_id == crate::platform::hotkey::FILE_STATION_HOTKEY_ID {
+                        self.show_file_station(cx);
+                        continue;
                     }
-                    let state = self.state.clone();
-                    let item_id = {
-                        let s = state.read(cx);
-                        s.latest_hotkey_item_id(slot)
-                    };
-                    let format = state
-                        .read(cx)
-                        .settings
-                        .latest_hotkeys
-                        .get(slot)
-                        .and_then(|e| {
-                            if e.paste_format.is_empty() {
-                                None
-                            } else {
-                                serde_json::from_str(&e.paste_format).ok()
-                            }
-                        })
-                        .unwrap_or(crate::core::types::HotkeyPasteFormat::Default);
-                    if let Some(id) = item_id {
-                        state.update(cx, move |s, _cx| {
-                            Self::paste_item_with_format(s, id, format);
-                        });
-                    }
+                    self.apply_item_hotkey(item_id, cx);
                 }
             }
         }
@@ -1732,6 +1753,25 @@ impl WindowManager {
         if main_presses > 0 {
             self.flush_main_presses(main_presses, cx);
         }
+    }
+
+    fn apply_continuous_paste(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        crate::platform::focus::sample_paste_target();
+        self.state.update(cx, |state, cx| {
+            state.paste_next_continuous();
+            cx.notify();
+        });
+    }
+
+    fn apply_item_hotkey(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        if self.quick_visible {
+            self.dismiss_quick_window(cx);
+        }
+        let format = self.state.read(cx).get_item_hotkey_format(item_id);
+        self.state.update(cx, |state, _cx| {
+            Self::paste_item_with_format(state, item_id, format);
+        });
     }
 
     /// Apply a run of `Main` presses as a single toggle.
@@ -1749,6 +1789,10 @@ impl WindowManager {
 
     /// Apply the summed `Main` intent of one poll tick.
     fn apply_main_toggle(&mut self, cx: &mut Context<Self>) {
+        self.apply_main_toggle_from(false, cx);
+    }
+
+    fn apply_main_toggle_from(&mut self, from_action: bool, cx: &mut Context<Self>) {
         if self.visible {
             // A show that has not reached the screen yet must never be toggled
             // off: `hide()` cancels `_main_show_task`, so the panel would never
@@ -1770,7 +1814,15 @@ impl WindowManager {
             }
             self.hide_with_reason("hotkey", cx);
         } else {
-            self.show_and_focus(cx);
+            self.show_main_window_with_layer(false, from_action, cx);
+        }
+    }
+
+    fn apply_favorites_toggle(&mut self, cx: &mut Context<Self>) {
+        if !self.quick_visible {
+            self.show_quick_window(cx);
+        } else if !self.quick_suppress_until.is_some_and(|until| Instant::now() <= until) {
+            self.dismiss_quick_window(cx);
         }
     }
 
@@ -1786,7 +1838,7 @@ impl WindowManager {
     /// 全程不弹出/隐藏/移动任何 Clippi 窗口、不抢占焦点（spec §3.2）。
     fn paste_plain_from_clipboard(&mut self, cx: &mut Context<Self>) {
         use crate::core::paste_plain::{
-            map_to_plain_paste, ClipboardContentClass, PastePlainDecision,
+            ClipboardContentClass, PastePlainDecision, map_to_plain_paste,
         };
         use crate::platform::clipboard::{
             classify_clipboard_for_plain_paste, with_clipboard_context,
@@ -1913,7 +1965,6 @@ impl WindowManager {
                         self.recording_paste_shortcut_app = None;
                         self.recording_item_hotkey_id = None;
                         self.recording_item_hotkey_format = None;
-                        self.recording_latest_slot = None;
                         hk.finish_recording();
                         hk.register();
                         self.state.update(cx, |state, _cx| {
@@ -1959,7 +2010,10 @@ impl WindowManager {
                         match hk.update_quick_hotkey(&new_hotkey) {
                             Ok(()) => {
                                 self.state.update(cx, |state, _cx| {
+                                    let previous = state.settings.quick_hotkey.clone();
+                                    state.settings.move_hotkey_priority(&previous, &new_hotkey);
                                     state.settings.quick_hotkey = new_hotkey;
+                                    state.settings.quick_hotkey_enabled = true;
                                     state.settings.save();
                                     state.recording_quick_hotkey = false;
                                 });
@@ -1991,6 +2045,8 @@ impl WindowManager {
                         match hk.update_paste_plain_hotkey(&new_hotkey) {
                             Ok(()) => {
                                 self.state.update(cx, |state, _cx| {
+                                    let previous = state.settings.paste_plain_hotkey.clone();
+                                    state.settings.move_hotkey_priority(&previous, &new_hotkey);
                                     state.settings.paste_plain_hotkey = new_hotkey;
                                     state.settings.save();
                                     state.recording_paste_plain_hotkey = false;
@@ -2028,41 +2084,15 @@ impl WindowManager {
                     return;
                 }
 
-                // Check if recording for a latest-N slot hotkey.
-                if let Some(slot) = self.recording_latest_slot.take() {
-                    hk.finish_recording();
-                    if !new_hotkey.is_empty() {
-                        self.commit_latest_hotkey(slot, &new_hotkey, cx);
-                    } else {
-                        self.cancel_custom_recording(cx);
-                    }
-                    return;
-                }
-
                 if !new_hotkey.is_empty() {
-                    // Guide to takeover if user tries to record Win+V.
-                    #[cfg(target_os = "windows")]
-                    if new_hotkey.eq_ignore_ascii_case("Win+V")
-                        && !self.state.read(cx).settings.replace_system_win_v
-                    {
-                        hk.finish_recording();
-                        hk.register();
-                        self.state.update(cx, |state, _cx| {
-                            state.hotkey_recording = false;
-                            state.toast_message =
-                                Some(I18nKey::WinVGuideToTakeover.text().to_string());
-                            state.toast_is_warning = true;
-                        });
-                        cx.emit(WindowManagerEvent::HotkeyRecordingComplete);
-                        return;
-                    }
-
                     match hk.update_hotkey(&new_hotkey) {
                         Ok(()) => {
                             // --- update_hotkey already registered the new hotkey. ---
                             hk.finish_recording();
                             hk.register();
                             self.state.update(cx, |state, _cx| {
+                                let previous = state.settings.hotkey.clone();
+                                state.settings.move_hotkey_priority(&previous, &new_hotkey);
                                 state.settings.hotkey = new_hotkey.clone();
                                 state.settings.save();
                                 state.hotkey_recording = false;
@@ -2169,13 +2199,29 @@ impl WindowManager {
     }
 
     fn poll_sync(&mut self, cx: &mut Context<Self>) {
+        let state_visible = {
+            let state = self.state.read(cx);
+            state.file_station_visible || state.continuous_copy.recording
+        };
+        let station_visible = self
+            .station_windows
+            .as_ref()
+            .is_some_and(super::station_windows::StationWindows::has_visible_surface);
+        let windows_visible = self.visible || self.quick_visible || state_visible || station_visible;
         let sync_service = &mut self.sync_service;
-        let outcome = self.state.update(cx, |state, _cx| sync_service.poll(state));
-        if outcome.data_changed {
+        let outcome = self
+            .state
+            .update(cx, |state, _cx| sync_service.poll(state, windows_visible));
+        if outcome.data_changed && windows_visible {
             cx.emit(WindowManagerEvent::ClipboardChanged);
         }
         if outcome.state_changed {
             cx.emit(WindowManagerEvent::SyncChanged);
+        }
+        if outcome.cycle_completed && !windows_visible {
+            log::info!("sync completed while all windows were hidden");
+            crate::platform::util::log_process_memory("sync.complete.before_trim");
+            crate::platform::util::request_working_set_trim();
         }
     }
 
@@ -2187,17 +2233,19 @@ impl WindowManager {
         // Update foreground app name for blacklist
         self.update_foreground_app_name(cx);
 
+        #[cfg(not(target_os = "windows"))]
+        self.check_main_focus(cx);
+    }
+
+    fn check_main_focus(&mut self, cx: &mut Context<Self>) {
         // Any Clippi-owned window counts as "still in Clippi": the tag sidebar
         // and native dialogs are separate windows, and losing focus to them must
         // not close the panel.
         let is_own_fg = self.is_own_window_foreground();
         if is_own_fg {
             self.main_foreground_since_show = true;
+            self.suppress_until = None;
         }
-
-        // Keep the Alt hint badges in step with the live keyboard even when a
-        // modifier event never reaches the window (`poll_alt_hint`).
-        self.poll_alt_hint(cx);
 
         // --- Auto-hide logic for main window ---
         // --- Guard conditions: any true → skip auto-hide ---
@@ -2217,115 +2265,67 @@ impl WindowManager {
         if !self.auto_hide
             || self.pinned
             || !self.visible
-            || self.is_suppressed()
+            || self.main_show_pending
+            || self.native_dialogs.is_suppressed(Instant::now())
             || is_own_fg
             || !self.main_foreground_since_show
             || recording_system_menu
         {
-            self.main_focus_lost_ticks = 0;
             return;
         }
 
-        // Require the loss to persist across poll ticks. A single sample right
-        // after a show can be an activation still in flight (or a transient
-        // owner switch), and hiding on that looks like "the panel flashed and
-        // vanished". Two consecutive ticks (≈400 ms) mean the user really moved
-        // on.
-        self.main_focus_lost_ticks = self.main_focus_lost_ticks.saturating_add(1);
-        if self.main_focus_lost_ticks < 2 {
-            return;
-        }
-        self.main_focus_lost_ticks = 0;
         self.hide_with_reason("auto_hide", cx);
     }
 
-    /// Hide the shortcut badges for the Alt that is still held by the gesture
-    /// that summoned this window, and watch for its release.
-    ///
-    /// The gate itself lives in `AppState`; the watcher only exists so the
-    /// release is noticed within a frame. [`Self::poll_alt_hint`] reconciles the
-    /// state too, but a release immediately followed by the next press would
-    /// fall between two 200 ms poll ticks and leave the gate armed — the press
-    /// would then be ignored exactly when the user expects the hints.
-    fn arm_alt_hint_gate(&mut self, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| {
-            if state.arm_alt_hint_gate() {
-                cx.notify();
-            }
-        });
-        // Detached: the task ends on its own once the gate is disarmed or the
-        // window hides. A stale instance from a previous show can linger for a
-        // single tick, which is harmless — it polls the same gate.
-        cx.spawn(async move |weak_self, cx| loop {
-            Timer::after(Duration::from_millis(16)).await;
-            let Some(this) = weak_self.upgrade() else {
-                break;
-            };
-            let keep_watching = this
-                .update(cx, |wm, cx| wm.poll_alt_hint_gate(cx))
-                .unwrap_or(false);
-            if !keep_watching {
-                break;
-            }
-        })
-        .detach();
-    }
-
-    /// Disarm the gate once the carried-over Alt is released.
-    ///
-    /// Returns whether the release watcher should keep polling.
-    fn poll_alt_hint_gate(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.visible || !self.state.read(cx).alt_hint_gated {
-            return false;
-        }
-        if crate::platform::hotkey::alt_is_down() {
-            return true;
-        }
-        self.apply_alt_hint(false, cx);
-        false
-    }
-
-    /// Reconcile the hint badges with the live keyboard once per poll tick.
-    ///
-    /// Modifier events are the normal path. This is the fallback for events
-    /// the window never sees: the release of the Alt that summoned the panel
-    /// (delivered before the window owns the keyboard, after which Windows
-    /// suppresses the redundant `ModifiersChanged`), or a later press whose
-    /// event was suppressed for the same reason. Without it a missed release
-    /// would leave the badges stuck on and a missed press would keep them
-    /// hidden.
-    fn poll_alt_hint(&mut self, cx: &mut Context<Self>) {
-        if !self.visible {
-            return;
-        }
-        let (active, enabled) = {
-            let state = self.state.read(cx);
-            (
-                state.main_window_active,
-                state.settings.alt_shortcuts_enabled,
-            )
+    #[cfg(target_os = "windows")]
+    fn main_pointer_down(&mut self, x: i32, y: i32, cx: &mut Context<Self>) {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint},
         };
-        // A visible but unfocused panel must not light up for Alt pressed in
-        // the window (or application) that does have the focus.
-        if !active || !enabled {
+
+        // If the panel has never obtained focus, clicking away may produce
+        // no foreground transition to run the normal auto-hide handler.
+        if !self.auto_hide
+            || self.pinned
+            || !self.visible
+            || self.main_show_pending
+            || self.main_foreground_since_show
+            || self.native_dialogs.is_suppressed(Instant::now())
+            || self.hotkey.as_ref().is_some_and(|hotkey| hotkey.recording_system_menu_gesture())
+        {
             return;
         }
-        let down = crate::platform::hotkey::alt_is_down();
-        // A still-held Alt behind an armed gate is the summoning gesture; the
-        // release watcher owns that transition.
-        if down && self.state.read(cx).alt_hint_gated {
-            return;
+        let mut pid = 0;
+        unsafe {
+            let clicked = WindowFromPoint(POINT { x, y });
+            if !clicked.is_null() {
+                GetWindowThreadProcessId(clicked, &mut pid);
+            }
         }
-        self.apply_alt_hint(down, cx);
+        if pid != std::process::id() {
+            self.hide_with_reason("outside_click", cx);
+        }
     }
 
-    /// Push an observed Alt state into the badges, repainting on change.
-    fn apply_alt_hint(&mut self, down: bool, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| {
-            if state.observe_alt(down) {
-                cx.notify();
+    #[cfg(target_os = "windows")]
+    fn quick_pointer_down(&mut self, x: i32, y: i32, left: bool, cx: &mut Context<Self>) {
+        if !self.quick_visible || self.quick_wait_for_mouse_release || self.native_dialogs.is_suppressed(Instant::now()) {
+            return;
+        }
+        let Some(bounds) = crate::platform::station_ball::rect(self.quick_hwnd) else { return; };
+        if x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom { return; }
+        if left {
+            if let Some(view) = &self.quick_view {
+                if view.read(cx).context_open() { view.update(cx, |view, cx| view.close_context(cx)); }
             }
-        });
+        }
+        if self.state.read(cx).settings.favorites_pinned {
+            if let Some(view) = &self.quick_view { view.update(cx, |view, cx| view.blur_query(cx)); }
+            keyboard_hook::set_enabled(false);
+        } else if !self.quick_view.as_ref().is_some_and(|view| view.read(cx).keep_open(cx)) {
+            self.dismiss_quick_window(cx);
+        }
     }
 
     /// Hide the quick window if the user clicks outside its bounds.
@@ -2341,59 +2341,12 @@ impl WindowManager {
 
         #[cfg(target_os = "windows")]
         {
-            use windows_sys::Win32::Foundation::{POINT, RECT};
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
-
-            const VK_LBUTTON: i32 = 0x01;
-            const VK_RBUTTON: i32 = 0x02;
-            const VK_MBUTTON: i32 = 0x04;
-            const VK_SHIFT: i32 = 0x10;
-            const VK_CONTROL: i32 = 0x11;
-
-            // Check both the current down bit and the latched "pressed since last
-            // poll" bit. The latter catches short clicks that begin and end
-            // between two 16 ms quick-loop ticks.
-            unsafe {
-                let states =
-                    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(|vkey| GetAsyncKeyState(vkey));
-                let mouse_down = states.iter().any(|state| (state & i16::MIN) != 0);
-                let pressed = states.iter().any(|state| (state & 0x0001) != 0)
-                    || (mouse_down && !self.quick_mouse_down);
-                self.quick_mouse_down = mouse_down;
-
-                // ── Modifier key state ──
-                let shift_held = (GetAsyncKeyState(VK_SHIFT) & i16::MIN) != 0;
-                let ctrl_held = (GetAsyncKeyState(VK_CONTROL) & i16::MIN) != 0;
-                if let Some(ref view) = self.quick_view {
-                    view.update(cx, |view, cx| {
-                        view.set_modifiers(shift_held, ctrl_held, cx);
-                    });
-                }
-
-                if pressed && !suppressed {
-                    // Button activity since last poll — check cursor position.
-                    let mut cursor = POINT { x: 0, y: 0 };
-                    if GetCursorPos(&mut cursor) != 0 {
-                        let hwnd = self.quick_hwnd as *mut std::ffi::c_void;
-                        let mut rect = RECT {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        };
-                        if !hwnd.is_null()
-                            && GetWindowRect(hwnd, &mut rect) != 0
-                            && (cursor.x < rect.left
-                                || cursor.x >= rect.right
-                                || cursor.y < rect.top
-                                || cursor.y >= rect.bottom)
-                        {
-                            self.dismiss_quick_window(cx);
-                        }
-                    }
-                }
+            let shift_held = unsafe { GetAsyncKeyState(0x10) & i16::MIN != 0 };
+            if let Some(view) = &self.quick_view {
+                view.update(cx, |view, cx| view.set_modifiers(shift_held, cx));
             }
+            let _ = suppressed;
         }
 
         #[cfg(target_os = "macos")]
@@ -2408,16 +2361,21 @@ impl WindowManager {
             {
                 let flags = NSEvent::modifierFlags_class();
                 let shift_held = flags.contains(objc2_app_kit::NSEventModifierFlags::Shift);
-                let ctrl_held = flags.contains(objc2_app_kit::NSEventModifierFlags::Control)
-                    || flags.contains(objc2_app_kit::NSEventModifierFlags::Command);
                 if let Some(ref view) = self.quick_view {
                     view.update(cx, |view, cx| {
-                        view.set_modifiers(shift_held, ctrl_held, cx);
+                        view.set_modifiers(shift_held, cx);
                     });
                 }
             }
 
-            if suppressed || !pressed || self.quick_ns_window == 0 {
+            if suppressed
+                || !pressed
+                || self.quick_ns_window == 0
+                || self
+                    .quick_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).keep_open(cx))
+            {
                 return;
             }
 
@@ -2446,6 +2404,9 @@ impl WindowManager {
         };
 
         match action {
+            Some(TrayAction::BallHelp) => {
+                super::station_windows::show_ball_help(self.state.read(cx));
+            }
             Some(TrayAction::Show) => {
                 self.tray_triggered = true;
                 self.show_and_focus(cx);
@@ -2454,7 +2415,7 @@ impl WindowManager {
             Some(TrayAction::OpenSettings) => {
                 if !self.visible {
                     self.tray_triggered = true;
-                    self.show_and_focus(cx);
+                    self.show_main_window(true, cx);
                     self.tray_triggered = false;
                 }
                 cx.emit(WindowManagerEvent::OpenSettings);
@@ -2465,20 +2426,13 @@ impl WindowManager {
             Some(TrayAction::Quit) => {
                 self.do_quit(cx);
             }
-            Some(TrayAction::CheckUpdate) => {
-                // Emit OpenVersionSettings BEFORE start_update_check so the
-                // RootView switches to the version tab first. Otherwise the
-                // UpdateProgress(Checking) event arrives while current_view is
-                // still "clipboard" and the on-version-tab suppression fails.
-                cx.emit(WindowManagerEvent::OpenVersionSettings);
-                self.start_update_check(cx);
-                if !self.visible {
-                    self.tray_triggered = true;
-                    self.show_and_focus(cx);
-                    self.tray_triggered = false;
-                }
-            }
             None => {}
+        }
+    }
+
+    pub fn set_hide_tray_icon(&self, hide: bool) {
+        if let Some(tray) = &self.tray {
+            tray.set_visible(!hide);
         }
     }
 
@@ -2502,12 +2456,16 @@ impl WindowManager {
             if self.hwnd == 0 {
                 return;
             }
+            if self.geometry_settle_until.is_some_and(|until| Instant::now() < until) {
+                return;
+            }
             let hwnd = self.hwnd as *mut std::ffi::c_void;
 
             // Detect DPI changes and force layout invalidation.
             let current_dpi = unsafe { GetDpiForWindow(hwnd) } as u32;
             if current_dpi != self.last_system_dpi && self.last_system_dpi != 0 {
                 self.last_system_dpi = current_dpi;
+                self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(350));
                 cx.emit(WindowManagerEvent::DpiChanged);
                 // GPUI has already handled WM_DPICHANGED and WM_SIZE. Emitting
                 // the event is sufficient to invalidate Clippi's own views;
@@ -2600,6 +2558,7 @@ impl WindowManager {
         self.geometry_last_change = Some(Instant::now());
         self.geometry_retry_count = 0;
         self.geometry_next_retry = None;
+        crate::services::poll_loop::wake();
     }
 
     /// Poll-driven trailing-edge flush: writes settings only after the window
@@ -2645,12 +2604,19 @@ impl WindowManager {
     /// stale settings copy.
     fn persist_geometry(&mut self, cx: &mut Context<Self>) -> bool {
         let (x, y, width, height) = (self.saved_x, self.saved_y, self.saved_w, self.saved_h);
+        let area = monitor::get_work_area_logical_size(x, y);
         self.state.update(cx, |state, _cx| {
             if width > 0.0 && height > 0.0 {
                 state.settings.saved_window_x = x;
                 state.settings.saved_window_y = y;
-                state.settings.saved_window_width = width;
-                state.settings.saved_window_height = height;
+                if let Some((area_width, area_height)) = area {
+                    state.settings.saved_window_width =
+                        crate::core::frontend::size_ratio(width, area_width)
+                            .unwrap_or(state.settings.saved_window_width);
+                    state.settings.saved_window_height =
+                        crate::core::frontend::size_ratio(height, area_height)
+                            .unwrap_or(state.settings.saved_window_height);
+                }
             }
             match state.settings.save_result() {
                 Ok(()) => true,
@@ -2671,25 +2637,20 @@ impl WindowManager {
     // calls any show/focus entry (`show_and_focus` / `show_quick_window`,
     // AC1) and none writes the visibility state bits (C2).
 
-    /// Use the same visible bars for popup creation, positioning, and rendering.
-    fn current_quick_height(&self, cx: &mut Context<Self>) -> f32 {
-        quick_window_height(self.state.read(cx))
-    }
-
     /// C4 terminal positioning fallback for the quick window: when the caret /
     /// cursor monitor queries fail, resolve a deterministic position through
     /// the C3 fallback chain from a fresh monitor snapshot. Never returns
     /// `(0,0)`; `None` means no remaining monitor yields a valid target, in
     /// which case the caller keeps the window hidden (04-spec §4).
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    fn quick_position_c3_fallback(&self, quick_h: f32) -> Option<(i32, i32)> {
+    fn quick_position_c3_fallback(&self, quick_w: f32, quick_h: f32) -> Option<(i32, i32)> {
         let snapshot = monitor::enumerate_monitors()?;
         if snapshot.is_empty() {
             return None;
         }
         let target = monitor::pick_migration_target(&snapshot.monitors, monitor::get_cursor_pos())?;
         let scale = monitor::get_scale_factor(target.x, target.y);
-        let win_w = (QUICK_WINDOW_WIDTH * scale) as i32;
+        let win_w = (quick_w * scale) as i32;
         let win_h = (quick_h * scale) as i32;
         Some(clamp_to_work_area(
             target.x, target.y, win_w, win_h, &target,
@@ -2729,6 +2690,10 @@ impl WindowManager {
         self.topology_generation = self.topology_generation.wrapping_add(1);
         let generation = self.topology_generation;
         self.last_monitor_snapshot = Some(snapshot.clone());
+
+        if let Some(windows) = &mut self.station_windows {
+            windows.on_topology_change(cx);
+        }
 
         // C2: read-only visibility branches — hidden windows stay hidden.
         if self.visible {
@@ -2781,8 +2746,8 @@ impl WindowManager {
     #[cfg(target_os = "windows")]
     fn poll_visibility_guard(&mut self, _cx: &mut Context<Self>) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsWindowVisible, SetWindowPos, ShowWindow, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+            IsWindowVisible, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SetWindowPos, ShowWindow,
         };
 
         // --- Main window ---
@@ -2830,6 +2795,7 @@ impl WindowManager {
                 );
             }
             self.visible = false;
+            self.state.update(_cx, |state, _| state.set_main_window_visible(false));
         } else {
             self.main_inverse_guard_logged = false;
         }
@@ -2867,6 +2833,15 @@ impl WindowManager {
         } else {
             self.quick_guard_episode_logged = false;
         }
+
+        if let Some(windows) = &self.station_windows {
+            let state = self.state.read(_cx);
+            windows.guard_visibility(
+                state.file_station_visible,
+                state.continuous_copy.recording || state.continuous_copy.visible,
+            );
+        }
+
     }
 
     /// C3: when the visible main window's bounds no longer overlap any
@@ -2911,14 +2886,22 @@ impl WindowManager {
             return;
         }
 
-        if !monitor::window_needs_migration(&bounds, &snapshot.work_areas()) {
-            return; // still overlaps a remaining work area — nothing to do.
-        }
-
-        let cursor = monitor::get_cursor_pos();
-        let Some(target) = monitor::pick_migration_target(&snapshot.monitors, cursor) else {
+        let center = (bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        let target = snapshot
+            .monitors
+            .iter()
+            .find(|monitor| monitor.rect.contains_point(center.0, center.1))
+            .map(|monitor| monitor.work_area)
+            .filter(|area| area.is_valid())
+            .or_else(|| {
+                monitor::pick_migration_target(
+                    &snapshot.monitors,
+                    monitor::get_cursor_pos(),
+                )
+            });
+        let Some(target) = target else {
             log::warn!(
-                "monitor topology: no remaining monitor work area; leaving main window at ({},{})",
+                "monitor topology: no usable monitor work area; leaving main window at ({},{})",
                 bounds.x,
                 bounds.y
             );
@@ -2927,9 +2910,11 @@ impl WindowManager {
 
         let (x, y) = clamp_to_work_area(bounds.x, bounds.y, bounds.width, bounds.height, &target);
         log::info!(
-            "monitor topology: migrating main window ({},{}) → ({},{})",
+            "monitor topology: moving main window without resizing ({},{},{},{}) → ({},{})",
             bounds.x,
             bounds.y,
+            bounds.width,
+            bounds.height,
             x,
             y
         );
@@ -2957,9 +2942,7 @@ impl WindowManager {
                 SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
             };
             let hwnd = hwnd_isize as *mut std::ffi::c_void;
-            // SAFETY: `hwnd` is our own main window. SWP_NOACTIVATE keeps the
-            // foreground app and SWP_NOSIZE preserves the GPUI-managed size —
-            // only the position changes.
+            // Preserve the current physical size. DPI handling belongs to GPUI.
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -3014,7 +2997,7 @@ impl WindowManager {
             return;
         };
 
-        let quick_h = self.current_quick_height(cx);
+        let (quick_w, quick_h) = quick_window_size(self.state.read(cx));
 
         // Keep the current top-left when it still overlaps a remaining work
         // area; otherwise pick the C3 fallback target (cursor monitor →
@@ -3030,7 +3013,7 @@ impl WindowManager {
                     let pos = clamp_to_work_area(
                         bounds.x,
                         bounds.y,
-                        (QUICK_WINDOW_WIDTH * scale) as i32,
+                        (quick_w * scale) as i32,
                         (quick_h * scale) as i32,
                         &target,
                     );
@@ -3080,7 +3063,7 @@ impl WindowManager {
             // can update GPUI before the final size compensation.
             let current_sf =
                 unsafe { GetDpiForWindow(quick_hwnd as *mut std::ffi::c_void) } as f32 / 96.0;
-            position_quick_window_windows(quick_hwnd, x, y, quick_h, current_sf, false);
+            position_quick_window_windows(quick_hwnd, x, y, quick_w, quick_h, current_sf, false);
 
             // Phase 2: enforce the target-monitor client size with the frame
             // insets measured after the DPI change (two-phase pattern).
@@ -3096,7 +3079,7 @@ impl WindowManager {
                 return;
             }
 
-            position_quick_window_windows(quick_hwnd, x, y, quick_h, target_sf, true);
+            position_quick_window_windows(quick_hwnd, x, y, quick_w, quick_h, target_sf, true);
 
             if let Some(handle) = quick_window {
                 let _ = cx.update_window(handle, |_, window, _cx| window.refresh());
@@ -3279,7 +3262,9 @@ impl WindowManager {
 
         // Tray-triggered opens always use "remember" position — the cursor
         // is near the tray at the screen edge and center/follow look awkward.
-        let mode = if self.tray_triggered {
+        let mode = if self.ball_centered_show {
+            &PositionMode::Center
+        } else if self.tray_triggered {
             &PositionMode::Remember
         } else {
             &self.position_mode
@@ -3385,7 +3370,74 @@ impl WindowManager {
     /// When the window is already visible this only extends the suppress
     /// period and brings the window to foreground — it skips repositioning
     /// and item reload to avoid disrupting the current view.
+    pub fn set_initially_hidden(&mut self) {
+        self.visible = false;
+    }
+
+    pub fn set_station_windows(&mut self, windows: super::station_windows::StationWindows) {
+        self.station_windows = Some(windows);
+    }
+
+    pub(super) fn accept_station_drop(&mut self, payload: crate::platform::station_drop::Payload, cx: &mut Context<Self>) {
+        if let Some(windows) = &mut self.station_windows { windows.accept_drop(payload, cx); }
+    }
+
+    pub fn show_file_station(&mut self, cx: &mut Context<Self>) {
+        crate::services::poll_loop::wake();
+        if self.quick_visible {
+            self.dismiss_quick_window(cx);
+        }
+        if self.visible {
+            self.hide_with_reason("file_station", cx);
+        }
+        if let Some(windows) = &mut self.station_windows {
+            windows.show(cx);
+        }
+    }
+
+    pub fn add_clipboard_item_to_station(
+        &mut self,
+        item: &crate::core::types::ClipboardItem,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(windows) = &mut self.station_windows {
+            // Copy notifications and list entries can carry a shortened preview.
+            let original = self.state.read(cx).db.get_by_hash(item.content_hash).ok().flatten();
+            windows.add_clipboard_item(original.as_ref().unwrap_or(item), cx);
+        }
+    }
+
+    pub fn open_toast_item_menu(
+        &mut self,
+        item: crate::core::types::ClipboardItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_main_window(false, cx);
+        cx.emit(WindowManagerEvent::OpenToastItemMenu(item));
+    }
+
     pub fn show_and_focus(&mut self, cx: &mut Context<Self>) {
+        self.show_main_window(false, cx);
+    }
+
+    fn show_main_window(&mut self, directed_navigation: bool, cx: &mut Context<Self>) {
+        self.show_main_window_with_layer(directed_navigation, false, cx);
+    }
+
+    fn show_main_window_with_layer(
+        &mut self,
+        directed_navigation: bool,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] from_action: bool,
+        cx: &mut Context<Self>,
+    ) {
+        crate::services::poll_loop::wake();
+        let reset_to_clipboard = reset_home_for_main_show(
+            self.state.read(cx).settings.always_reset_to_clipboard,
+            directed_navigation,
+        );
+        if reset_to_clipboard {
+            cx.emit(WindowManagerEvent::ResetToClipboard);
+        }
         #[cfg(target_os = "windows")]
         if !self.visible {
             crate::platform::focus_restore::capture();
@@ -3406,23 +3458,24 @@ impl WindowManager {
         let was_already_visible = self.visible;
         self.visible = true;
         // A fresh summon starts a fresh focus-loss count.
-        self.main_focus_lost_ticks = 0;
         self.main_foreground_since_show = false;
-        // A summoning Alt+key hotkey is still holding Alt while the panel
-        // appears, and the window takes that live modifier state in the moment
-        // it gains focus. Gate the badges so the summoning gesture does not
-        // light them up — and leave them stuck once its release is missed —
-        // so only a fresh press on the focused panel reveals the hints.
-        if !was_already_visible
-            && self.state.read(cx).settings.alt_shortcuts_enabled
-            && crate::platform::hotkey::alt_is_down()
-        {
-            self.arm_alt_hint_gate(cx);
-        }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        self.set_sidebar_allowed(self.sidebar_allowed);
-
         if was_already_visible {
+            #[cfg(target_os = "windows")]
+            if self.ball_centered_show {
+                let position = self.calculate_position();
+                let hwnd = self.hwnd;
+                cx.spawn(async move |_, _| {
+                    Timer::after(Duration::from_millis(1)).await;
+                    if let Some((x, y)) = position {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                        unsafe {
+                            SetWindowPos(hwnd as _, std::ptr::null_mut(), x, y, 0, 0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                    }
+                }).detach();
+            }
             // --- Window is already open (e.g. user is in settings recording a ---
             // --- hotkey). Just bring to foreground without repositioning. ---
             #[cfg(target_os = "windows")]
@@ -3430,7 +3483,9 @@ impl WindowManager {
                 use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
                 let hwnd = self.hwnd as *mut std::ffi::c_void;
                 if !hwnd.is_null() {
-                    unsafe { SetForegroundWindow(hwnd) };
+                    if unsafe { SetForegroundWindow(hwnd) } == 0 {
+                        retry_main_window_activation(self.hwnd);
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -3462,21 +3517,10 @@ impl WindowManager {
                 .update(cx, |state, _cx| state.clear_keyword_filters());
         }
 
-        // When enabled, reset to clipboard history on every "show" action.
-        // Skip when tray_triggered is true — those are directed navigations
-        // (OpenSettings / OpenVersionSettings) that emit their own events after.
-        // Read synchronously: `tray_triggered` is cleared as soon as this
-        // function returns, so the spawned task must not look at it.
-        let reset_to_clipboard =
-            !self.tray_triggered && self.state.read(cx).settings.always_reset_to_clipboard;
-
         // NOTE: no `reload_items()` here. It used to run before the show task
         // was even spawned, so the panel could only appear after the whole scan.
         // It now runs in `after_main_window_shown()`, i.e. after `ShowWindow`.
         let keyword_active = self.state.read(cx).filters.has_keyword();
-        if reset_to_clipboard {
-            cx.emit(WindowManagerEvent::ResetToClipboard);
-        }
         log::info!(
             "wm show begin hwnd=0x{:X} quick_visible={} keyword={} suppress_left_ms={} reset_clipboard={}",
             self.hwnd,
@@ -3528,16 +3572,32 @@ impl WindowManager {
 
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
                     GetForegroundWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos,
-                    ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOW,
+                    ShowWindow, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+                    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
                 };
                 let raw = hwnd as *mut std::ffi::c_void;
-                if let Some((x, y)) = position {
+                if from_action {
+                    // Show and raise in one operation, as for the favorites popup.
+                    let (x, y, move_flags) = match position {
+                        Some((x, y)) => (x, y, 0),
+                        None => (0, 0, SWP_NOMOVE),
+                    };
+                    let raised = unsafe {
+                        SetWindowPos(
+                            raw, HWND_TOPMOST, x, y, 0, 0,
+                            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_SHOWWINDOW | move_flags,
+                        ) != 0
+                    };
+                    let _ = this.update(cx, |wm, _| wm.main_action_topmost = raised);
+                } else if let Some((x, y)) = position {
                     unsafe {
                         SetWindowPos(raw, HWND_TOP, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
                     }
                 }
                 let (set_fg, is_visible, fg_self) = unsafe {
-                    ShowWindow(raw, SW_SHOW);
+                    if !from_action || IsWindowVisible(raw) == 0 {
+                        ShowWindow(raw, SW_SHOW);
+                    }
                     // A launcher can supply STARTUPINFO(SW_HIDE), which Windows
                     // applies instead of the first ShowWindow argument. Retry
                     // only when the window is still hidden; subsequent calls
@@ -3672,16 +3732,18 @@ impl WindowManager {
     /// macOS.
     fn after_main_window_shown(&mut self, cx: &mut Context<Self>) {
         let started = Instant::now();
-        self.state.update(cx, |state, _cx| state.reload_items());
+        self.state.update(cx, |state, _cx| {
+            state.set_main_window_visible(true);
+            state.reload_items();
+        });
         let elapsed = started.elapsed();
         // The suppression window starts *after* the reload: the reload runs on
         // the UI thread, so nothing can consult the window while it happens, and
         // a press buffered during it must not toggle the panel off the moment it
         // becomes usable.
         self.suppress_until = Some(Instant::now() + Duration::from_millis(SUPPRESS_DURATION_MS));
-        // A refused activation is not a focus loss: auto-hide stays disarmed
-        // until the panel has actually held the foreground (`poll_focus`).
-        self.main_foreground_since_show = self.is_own_window_foreground();
+        // Only arm focus-loss hiding after observing Clippi in the foreground.
+        self.main_foreground_since_show |= self.is_own_window_foreground();
         if !self.main_foreground_since_show {
             log::info!(
                 "wm show not foreground; auto-hide disarmed until the panel gains focus fg_self=false"
@@ -3727,6 +3789,11 @@ impl WindowManager {
     ///
     /// Deferring hotkey creation to after the first frame ensures the input pipeline
     /// is ready before the first `show_and_focus` can be triggered.
+    pub fn reload_priority_hotkeys(&mut self, cx: &mut Context<Self>) {
+        let values = self.state.read(cx).settings.priority_hotkeys.clone();
+        if let Some(listener) = &mut self.hotkey { listener.set_priority_hotkeys(&values); }
+    }
+
     pub fn init_hotkey(&mut self, cx: &mut Context<Self>) {
         let hotkey_str = self.state.read(cx).settings.hotkey.clone();
         let enabled = self.state.read(cx).settings.quick_hotkey_enabled;
@@ -3776,19 +3843,23 @@ impl WindowManager {
         // Reload custom hotkeys from persisted state.
         if let Some(ref mut hk) = self.hotkey {
             let state = self.state.read(cx);
-            let item_hotkeys = state.db.get_all_custom_item_hotkeys().unwrap_or_else(|e| {
+            let mut item_hotkeys = state.db.get_all_custom_item_hotkeys().unwrap_or_else(|e| {
                 log::error!("Failed to load custom item hotkeys: {e}");
                 Vec::new()
             });
-            let latest_hotkeys: Vec<(usize, String)> = state
-                .settings
-                .latest_hotkeys
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !e.hotkey.is_empty())
-                .map(|(i, e)| (i, e.hotkey.clone()))
-                .collect();
-            hk.reload_custom_hotkeys(&item_hotkeys, &latest_hotkeys);
+            if !state.settings.file_station_hotkey.is_empty() {
+                item_hotkeys.push((
+                    crate::platform::hotkey::FILE_STATION_HOTKEY_ID,
+                    state.settings.file_station_hotkey.clone(),
+                ));
+            }
+            if !state.settings.continuous_paste_hotkey.is_empty() {
+                item_hotkeys.push((
+                    crate::platform::hotkey::CONTINUOUS_PASTE_HOTKEY_ID,
+                    state.settings.continuous_paste_hotkey.clone(),
+                ));
+            }
+            hk.reload_custom_hotkeys(&item_hotkeys);
         }
 
         // Register the paste-plain hotkey from persisted settings
@@ -3796,9 +3867,6 @@ impl WindowManager {
         // leave the hotkey unregistered — the existing registered hotkeys are
         // never disturbed (spec §6.3).
         self.reload_paste_plain_hotkey(cx);
-
-        // After fallback hotkey is registered, attempt Win+V takeover if enabled.
-        self.init_win_v_takeover(cx);
 
         log::info!(
             "startup: hotkeys ready at +{}ms listener={} main={:?} quick_enabled={}",
@@ -3809,299 +3877,22 @@ impl WindowManager {
         );
     }
 
-    // ── Win+V takeover (Windows only) ──
-
-    /// Try to apply the Win+V takeover after the fallback hotkey is already
-    /// registered.  Called from `init_hotkey()` at startup and from the
-    /// enable/recheck flows.
-    #[cfg(target_os = "windows")]
-    fn init_win_v_takeover(&mut self, cx: &mut Context<Self>) {
-        let replace = self.state.read(cx).settings.replace_system_win_v;
-        if !replace {
-            self.win_v_takeover_status = WinVTakeoverStatus::Disabled;
-            return;
-        }
-
-        match windows_hotkeys::inspect_win_v_registry() {
-            Ok(snapshot) => {
-                if !snapshot.win_v_disabled {
-                    self.win_v_takeover_status = WinVTakeoverStatus::RegistryUpdateRequired;
-                    return;
-                }
-            }
-            Err(e) => {
-                log::warn!("Failed to read Win+V registry state: {e}");
-                self.win_v_takeover_status = WinVTakeoverStatus::RegistryError;
-                return;
-            }
-        }
-
-        // Registry has V — try to register Win+V.
-        if let Some(ref mut hk) = self.hotkey {
-            match hk.update_hotkey("Win+V") {
-                Ok(()) => {
-                    log::info!("Win+V takeover: registered successfully");
-                    self.win_v_takeover_status = WinVTakeoverStatus::Active;
-                }
-                Err(e) => {
-                    log::warn!("Win+V takeover: register failed: {e}");
-                    self.win_v_takeover_status = WinVTakeoverStatus::HotkeyUnavailable;
-                }
-            }
-        } else {
-            // Hotkey listener not available — cannot register anything.
-            self.win_v_takeover_status = WinVTakeoverStatus::HotkeyUnavailable;
-        }
-    }
-
-    /// Enable Win+V takeover: write registry, persist setting, try to register.
-    #[cfg(target_os = "windows")]
-    pub fn enable_win_v_takeover(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let mutation = windows_hotkeys::configure_win_v_takeover()?;
-        log::info!("Win+V takeover enable: {mutation}");
-
-        self.state.update(cx, |state, _cx| {
-            state.settings.replace_system_win_v = true;
-            state.settings.save();
-        });
-
-        // Try to register Win+V immediately; keep fallback on failure.
-        if let Some(ref mut hk) = self.hotkey {
-            match hk.update_hotkey("Win+V") {
-                Ok(()) => {
-                    self.win_v_takeover_status = WinVTakeoverStatus::Active;
-                }
-                Err(_) => {
-                    self.win_v_takeover_status = WinVTakeoverStatus::HotkeyUnavailable;
-                }
-            }
-        } else {
-            self.win_v_takeover_status = WinVTakeoverStatus::HotkeyUnavailable;
-        }
-        cx.notify();
-        Ok(())
-    }
-
-    /// Disable Win+V takeover: cleanup registry, then switch to fallback.
-    ///
-    /// Uses a commit/rollback strategy:
-    /// 1. Switch hotkey to fallback.
-    /// 2. Clean up the registry.
-    /// 3. If registry cleanup fails, switch back to Win+V.
-    /// 4. Only persist the setting change after all steps succeed.
-    #[cfg(target_os = "windows")]
-    pub fn disable_win_v_takeover(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let fallback = self.state.read(cx).settings.hotkey.clone();
-
-        // Step 1: Switch to fallback hotkey.
-        if let Some(ref mut hk) = self.hotkey {
-            hk.update_hotkey(&fallback).map_err(|e| {
-                log::warn!("Win+V takeover: cannot restore fallback hotkey: {e}");
-                I18nKey::WinVFallbackUnavailable.text().to_string()
-            })?;
-        }
-
-        // Step 2: Clean up registry.
-        match windows_hotkeys::restore_win_v_if_managed() {
-            Ok(mutation) => {
-                log::info!("Win+V takeover disable: {mutation}");
-            }
-            Err(e) => {
-                log::error!("Win+V takeover: registry cleanup failed: {e}");
-                // Rollback: try to re-register Win+V.
-                if let Some(ref mut hk) = self.hotkey {
-                    if let Err(re) = hk.update_hotkey("Win+V") {
-                        log::error!(
-                            "Win+V takeover: rollback also failed ({re}); hotkey state is uncertain"
-                        );
-                        self.win_v_takeover_status = WinVTakeoverStatus::HotkeyUnavailable;
-                        cx.notify();
-                        return Err(format!(
-                            "Registry cleanup failed and rollback also failed: {e}"
-                        ));
-                    }
-                }
-                self.win_v_takeover_status = WinVTakeoverStatus::Active;
-                cx.notify();
-                return Err(format!("Registry cleanup failed; Win+V restored: {e}"));
-            }
-        }
-
-        // Step 3: All good — persist the setting change.
-        self.state.update(cx, |state, _cx| {
-            state.settings.replace_system_win_v = false;
-            state.settings.save();
-        });
-
-        self.win_v_takeover_status = WinVTakeoverStatus::Disabled;
-        cx.notify();
-        Ok(())
-    }
-
-    /// Get the current Win+V takeover status.
-    pub fn win_v_takeover_status(&self) -> WinVTakeoverStatus {
-        self.win_v_takeover_status
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    pub fn enable_win_v_takeover(&mut self, _cx: &mut Context<Self>) -> Result<(), String> {
-        Err("Win+V takeover is only available on Windows".into())
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    pub fn disable_win_v_takeover(&mut self, _cx: &mut Context<Self>) -> Result<(), String> {
-        Err("Win+V takeover is only available on Windows".into())
-    }
-
-    /// Re-check the registry and try to register Win+V (user-triggered).
-    #[cfg(target_os = "windows")]
-    pub fn recheck_win_v_takeover(&mut self, cx: &mut Context<Self>) {
-        match windows_hotkeys::inspect_win_v_registry() {
-            Ok(snapshot) => {
-                if !snapshot.win_v_disabled {
-                    self.win_v_takeover_status = WinVTakeoverStatus::RegistryUpdateRequired;
-                    cx.notify();
-                    return;
-                }
-            }
-            Err(e) => {
-                log::warn!("Win+V recheck: registry read failed: {e}");
-                self.win_v_takeover_status = WinVTakeoverStatus::RegistryError;
-                cx.notify();
-                return;
-            }
-        }
-
-        if let Some(ref mut hk) = self.hotkey {
-            match hk.update_hotkey("Win+V") {
-                Ok(()) => {
-                    log::info!("Win+V recheck: registered successfully");
-                    self.win_v_takeover_status = WinVTakeoverStatus::Active;
-                }
-                Err(_) => {
-                    self.win_v_takeover_status = WinVTakeoverStatus::HotkeyUnavailable;
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    pub fn recheck_win_v_takeover(&mut self, _cx: &mut Context<Self>) {}
-
-    /// Periodic registry re-check (called from 200 ms poll loop, throttled to 30 s).
-    ///
-    /// Entry condition is based on the persisted toggle, not the current runtime
-    /// status, so that `RegistryUpdateRequired` and `RegistryError` also
-    /// participate in automatic recovery.
-    #[cfg(target_os = "windows")]
-    fn periodic_win_v_recheck(&mut self, cx: &mut Context<Self>) {
-        if !self.state.read(cx).settings.replace_system_win_v {
-            return;
-        }
-
-        let now = Instant::now();
-        if let Some(last) = self.last_win_v_recheck {
-            if now.duration_since(last) < Duration::from_secs(30) {
-                return;
-            }
-        }
-        self.last_win_v_recheck = Some(now);
-
-        match windows_hotkeys::inspect_win_v_registry() {
-            Ok(snapshot) => {
-                if !snapshot.win_v_disabled {
-                    // V missing — if currently Active, fall back to configured hotkey.
-                    if self.win_v_takeover_status == WinVTakeoverStatus::Active {
-                        log::warn!("Win+V periodic: V removed from DisabledHotkeys; falling back");
-                        let fallback = self.state.read(cx).settings.hotkey.clone();
-                        if let Some(ref mut hk) = self.hotkey {
-                            if hk.update_hotkey(&fallback).is_err() {
-                                // Fallback registration failed, but Win+V is still
-                                // active (update_hotkey preserves old binding on
-                                // error).  Keep Active and retry next cycle.
-                                log::error!(
-                                    "Win+V periodic: fallback registration failed; Win+V still active"
-                                );
-                                cx.notify();
-                                return;
-                            }
-                        }
-                    }
-                    self.win_v_takeover_status = WinVTakeoverStatus::RegistryUpdateRequired;
-                    cx.notify();
-                    return;
-                }
-
-                // V is present — attempt registration if not already Active.
-                if self.win_v_takeover_status != WinVTakeoverStatus::Active {
-                    if let Some(ref mut hk) = self.hotkey {
-                        match hk.update_hotkey("Win+V") {
-                            Ok(()) => {
-                                log::info!("Win+V periodic: registered successfully");
-                                self.win_v_takeover_status = WinVTakeoverStatus::Active;
-                                cx.notify();
-                            }
-                            Err(_) => {
-                                self.win_v_takeover_status = WinVTakeoverStatus::HotkeyUnavailable;
-                                cx.notify();
-                            }
-                        }
-                    } else {
-                        self.win_v_takeover_status = WinVTakeoverStatus::HotkeyUnavailable;
-                        cx.notify();
-                    }
-                }
-            }
-            Err(e) => {
-                log::warn!("Win+V periodic: registry read failed: {e}");
-                if self.win_v_takeover_status != WinVTakeoverStatus::RegistryError {
-                    self.win_v_takeover_status = WinVTakeoverStatus::RegistryError;
-                    cx.notify();
-                }
-            }
-        }
-    }
-
-    /// Stubs for non-Windows platforms.
-    #[cfg(not(target_os = "windows"))]
-    fn init_win_v_takeover(&mut self, _cx: &mut Context<Self>) {
-        self.win_v_takeover_status = WinVTakeoverStatus::Disabled;
-    }
-
     /// Release memory without changing window visibility.
-    ///
-    /// Used when the window starts hidden (silent_start via
-    /// `WindowOptions { show: false }`) and on hide — drops the in-memory
-    /// items list, releases UI image caches, checkpoints the WAL, and trims
-    /// the process working set.
-    ///
-    /// Cleanup order matters: live objects (items, image caches) must be
-    /// dropped *before* the working-set trim runs, otherwise the pages cannot be
-    /// returned. Subscribers release their objects synchronously on
-    /// `ReleaseUiResources`, and the trim runs at the end of the background
-    /// checkpoint — after the SQLite page cache is gone too.
-    ///
-    /// With macOS surface compaction the compaction confirmation task runs a
-    /// *second* trim strictly after the hidden window's renderer has
-    /// processed the 1×1 resize (doc §3.5, `compact_main_macos_window` /
-    /// `compact_quick_macos_window`). Both are idempotent hints.
-    ///
-    /// `trim_working_set` controls the last step: the OS working-set trim is
-    /// what brings Task Manager back down to a few MB after the panel is
-    /// closed, but doing it during the silent-start release forces every page of
-    /// the binary to be faulted back in by the first summon (much worse on a
-    /// large debug build), so startup skips it and hide keeps it.
+    /// Release hidden panel rows and image caches, then checkpoint in the
+    /// background and optionally trim the process working set.
     pub fn release_memory(&mut self, trim_working_set: bool, cx: &mut Context<Self>) {
         let started = Instant::now();
-        self.state.update(cx, |state, _cx| state.clear_items());
+        crate::platform::util::log_process_memory("release.before");
+        self.state.update(cx, |state, _cx| {
+            state.set_main_window_visible(false);
+            state.clear_items();
+        });
         // Synchronously release list items + image caches in subscribers.
         cx.emit(WindowManagerEvent::ReleaseUiResources);
+        crate::platform::util::log_process_memory("release.after_ui_clear");
         // The WAL checkpoint is off the UI thread: `wal_checkpoint(TRUNCATE)`
         // waits for every reader and touches the disk, which turned hide (and
         // the silent-start release) into multi-second freezes in a user log.
-        // The working-set trim runs on that same background thread after the
-        // checkpoint, so it cannot race a still-open SQLite page cache.
         let db_path = self
             .state
             .read(cx)
@@ -4152,9 +3943,6 @@ impl WindowManager {
         );
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(attachment) = &self.sidebar_attachment {
-            attachment.set_enabled(false);
-        }
         self.cancel_active_hotkey_recording(cx);
         self._main_show_task = None;
         #[cfg(target_os = "windows")]
@@ -4176,10 +3964,6 @@ impl WindowManager {
         // here: no frame is rendered after this point, so without a fresh key
         // the next show would first paint whatever hint was frozen mid-fade
         // and only then animate it away.
-        self.state.update(cx, |state, _cx| {
-            state.set_alt_pressed(false);
-            state.alt_hint_generation = state.alt_hint_generation.wrapping_add(1);
-        });
         self.dismiss_ui(cx);
         let release_started = Instant::now();
         self.release_memory(true, cx);
@@ -4188,7 +3972,10 @@ impl WindowManager {
 
         #[cfg(target_os = "windows")]
         {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, ShowWindow, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SW_HIDE,
+            };
 
             let hwnd = self.hwnd as *mut std::ffi::c_void;
 
@@ -4208,8 +3995,15 @@ impl WindowManager {
             }
 
             if !hwnd.is_null() {
-                // SAFETY: HWND is our own window. `ShowWindow(SW_HIDE)` hides it.
                 unsafe { ShowWindow(hwnd, SW_HIDE) };
+                if std::mem::take(&mut self.main_action_topmost) && !self.pinned {
+                    unsafe {
+                        SetWindowPos(
+                            hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                    }
+                }
             }
         }
 
@@ -4226,7 +4020,6 @@ impl WindowManager {
         }
 
         self.visible = false;
-        self.main_focus_lost_ticks = 0;
         self.main_foreground_since_show = false;
         // Persist the final geometry immediately on hide (bypass debounce).
         let geometry_started = Instant::now();
@@ -4240,6 +4033,7 @@ impl WindowManager {
     }
 
     fn show_quick_window(&mut self, cx: &mut Context<Self>) {
+        crate::services::poll_loop::wake();
         #[cfg(target_os = "windows")]
         crate::platform::focus_restore::cancel();
         #[cfg(target_os = "windows")]
@@ -4273,17 +4067,14 @@ impl WindowManager {
             // `AppState::reload_items`), and while the popup is hidden that
             // second query is skipped.
             state.set_quick_window_visible(true);
-            state.reset_quick_source_filter_for_show();
             state.reload_quick_items();
             cx.notify();
         });
         view.update(cx, |view, cx| view.reset_for_show(cx));
         self.quick_visible = true;
         self.quick_mouse_down = Self::mouse_buttons_down();
-        // Debounce: prevent click-outside and hotkey toggle hides briefly after
-        // show. This absorbs double hotkey events and lets async positioning
-        // complete before the window is dismissible.
-        self.quick_suppress_until = Some(Instant::now() + Duration::from_millis(400));
+        self.quick_wait_for_mouse_release = self.quick_mouse_down;
+        self.quick_suppress_until = None;
         // Auto-focus search reaches the popup too: the setting puts the search
         // box into its text-entry state as soon as the popup is up, so the user
         // never has to click it — and the click that would dismiss a launcher
@@ -4309,13 +4100,12 @@ impl WindowManager {
             hotkey.set_quick_actions_enabled(!hook_available);
         }
         if hook_available {
-            self.update_quick_type_shortcuts(cx);
-            keyboard_hook::set_enabled(true);
+            keyboard_hook::set_enabled(view.read(cx).takes_keyboard(cx));
         }
 
         // Compute dynamic window height based on visible bars (C4: semantics
         // of QUICK_WINDOW_WIDTH × calc_quick_window_height unchanged).
-        let quick_h = self.current_quick_height(cx);
+        let (quick_w, quick_h) = quick_window_size(self.state.read(cx));
 
         // Positioning priority: Caret (Path A/B) → Cursor (Path D) → C3
         // fallback chain (issue-75 C4). Never fall back to window-centered
@@ -4324,10 +4114,10 @@ impl WindowManager {
         // from a fresh monitor snapshot; when no remaining monitor yields a
         // valid target the quick window stays hidden (04-spec §4 — never
         // (0,0)). macOS uses the same work-area fallback in logical points.
-        let Some((x, y)) = self.calculate_quick_position(quick_h).or_else(|| {
+        let Some((x, y)) = self.calculate_quick_position(quick_w, quick_h).or_else(|| {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
-                self.quick_position_c3_fallback(quick_h)
+                self.quick_position_c3_fallback(quick_w, quick_h)
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
@@ -4400,7 +4190,9 @@ impl WindowManager {
 
                 let hwnd = quick_hwnd as *mut std::ffi::c_void;
                 let current_sf = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-                position_quick_window_windows(quick_hwnd, x, y, quick_h, current_sf, false);
+                position_quick_window_windows(
+                    quick_hwnd, x, y, quick_w, quick_h, current_sf, false,
+                );
 
                 // Let WM_DPICHANGED update GPUI before measuring the new frame
                 // insets and enforcing the final target-monitor client size.
@@ -4414,7 +4206,7 @@ impl WindowManager {
                     return;
                 }
 
-                position_quick_window_windows(quick_hwnd, x, y, quick_h, target_sf, true);
+                position_quick_window_windows(quick_hwnd, x, y, quick_w, quick_h, target_sf, true);
 
                 if let Some(handle) = quick_window {
                     let _ = cx.update_window(handle, |_, window, _cx| window.refresh());
@@ -4447,6 +4239,7 @@ impl WindowManager {
         }
         self.quick_visible = false;
         self.quick_mouse_down = false;
+        self.quick_wait_for_mouse_release = false;
         if let Some(ref mut hotkey) = self.hotkey {
             hotkey.set_quick_actions_enabled(false);
         }
@@ -4526,22 +4319,12 @@ impl WindowManager {
                 view.update(cx, |view, cx| view.select_next_page(cx));
             }
             QuickAction::Paste => {
-                let (id, shift, ctrl, has_alt) = view.update(cx, |view, vcx| {
-                    let id = view.selected_item_id(vcx);
-                    let shift = view.shift_held;
-                    let ctrl = view.ctrl_held;
-                    let has_alt = if ctrl {
-                        view.ensure_alt_modes_for_selection(vcx)
-                    } else {
-                        view.has_alt_modes()
-                    };
-                    (id, shift, ctrl, has_alt)
+                let (id, shift) = view.update(cx, |view, vcx| {
+                    (view.selected_item_id(vcx), view.shift_held)
                 });
                 if let Some(id) = id {
                     if shift {
                         self.quick_paste_plain(id, cx);
-                    } else if ctrl && has_alt {
-                        self.quick_execute_selected_advanced(cx);
                     } else {
                         self.quick_paste_item(id, cx);
                     }
@@ -4553,56 +4336,21 @@ impl WindowManager {
                     self.quick_paste_plain(id, cx);
                 }
             }
-            QuickAction::PasteCtrl => {
-                self.quick_execute_selected_advanced(cx);
-            }
             QuickAction::Close => {
                 self.dismiss_quick_window(cx);
             }
             QuickAction::Pick(slot) => {
-                let (id, shift, ctrl, has_alt) = view.update(cx, |view, cx| {
-                    let id = view.select_visible_slot(slot, cx);
-                    let shift = view.shift_held;
-                    let ctrl = view.ctrl_held;
-                    let has_alt = if ctrl {
-                        view.ensure_alt_modes_for_selection(cx)
-                    } else {
-                        view.has_alt_modes()
-                    };
-                    (id, shift, ctrl, has_alt)
+                let (id, shift) = view.update(cx, |view, vcx| {
+                    (view.select_visible_slot(slot, vcx), view.shift_held)
                 });
                 if let Some(id) = id {
                     if shift {
                         self.quick_paste_plain(id, cx);
-                    } else if ctrl && has_alt {
-                        self.quick_execute_selected_advanced(cx);
                     } else {
                         self.quick_paste_item(id, cx);
                     }
                 }
             }
-            QuickAction::PreviousAltMode => {
-                view.update(cx, |view, cx| view.cycle_alt_mode(-1, cx));
-            }
-            QuickAction::NextAltMode => {
-                view.update(cx, |view, cx| view.cycle_alt_mode(1, cx));
-            }
-        }
-    }
-
-    fn quick_execute_selected_advanced(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.quick_view.clone() else {
-            return;
-        };
-        let result = view.update(cx, |view, cx| {
-            if !view.ensure_alt_modes_for_selection(cx) {
-                return None;
-            }
-            let mode = view.current_alt_mode.clone();
-            view.resolve_advanced_action(&mode, cx)
-        });
-        if let Some((id, mode)) = result {
-            self.quick_paste_alt(id, &mode, cx);
         }
     }
 
@@ -4611,28 +4359,40 @@ impl WindowManager {
         self.state
             .update(cx, |state, _cx| state.paste_item(id, plain));
         self.clear_quick_modifiers(cx);
-        self.dismiss_quick_window(cx);
+        if self.state.read(cx).settings.favorites_pinned {
+            if let Some(view) = &self.quick_view {
+                view.update(cx, |view, cx| view.blur_query(cx));
+            }
+            keyboard_hook::set_enabled(false);
+        }
+        if !self.state.read(cx).settings.favorites_pinned {
+            self.dismiss_quick_window(cx);
+        }
     }
 
     pub fn quick_paste_plain(&mut self, id: i64, cx: &mut Context<Self>) {
         self.state
             .update(cx, |state, _cx| state.paste_item_plain(id));
         self.clear_quick_modifiers(cx);
-        self.dismiss_quick_window(cx);
+        if self.state.read(cx).settings.favorites_pinned {
+            if let Some(view) = &self.quick_view {
+                view.update(cx, |view, cx| view.blur_query(cx));
+            }
+            keyboard_hook::set_enabled(false);
+        }
+        if !self.state.read(cx).settings.favorites_pinned {
+            self.dismiss_quick_window(cx);
+        }
     }
 
     pub fn quick_paste_alt(&mut self, id: i64, mode: &str, cx: &mut Context<Self>) {
-        if matches!(mode, "favorite" | "delete") {
+        if mode == "favorite" {
             self.state.update(cx, |state, cx| {
-                if mode == "favorite" {
-                    state.quick_toggle_item_favorite(id);
-                } else {
-                    state.quick_delete_item(id);
-                }
+                state.quick_toggle_item_favorite(id);
                 cx.notify();
             });
             if let Some(view) = self.quick_view.clone() {
-                view.update(cx, |view, cx| view.refresh_after_advanced_action(id, cx));
+                view.update(cx, |view, cx| view.refresh_after_item_action(id, cx));
             }
             return;
         }
@@ -4661,7 +4421,15 @@ impl WindowManager {
             }
         }
         self.clear_quick_modifiers(cx);
-        self.dismiss_quick_window(cx);
+        if self.state.read(cx).settings.favorites_pinned {
+            if let Some(view) = &self.quick_view {
+                view.update(cx, |view, cx| view.blur_query(cx));
+            }
+            keyboard_hook::set_enabled(false);
+        }
+        if !self.state.read(cx).settings.favorites_pinned {
+            self.dismiss_quick_window(cx);
+        }
     }
 
     /// Paste an item using the given format override (static, called from state.update).
@@ -4701,16 +4469,22 @@ impl WindowManager {
     fn clear_quick_modifiers(&mut self, cx: &mut Context<Self>) {
         if let Some(ref view) = self.quick_view {
             view.update(cx, |view, cx| {
-                view.set_modifiers(false, false, cx);
+                view.set_modifiers(false, cx);
             });
         }
     }
 
-    fn calculate_quick_position(&self, quick_h: f32) -> Option<(i32, i32)> {
+    fn calculate_quick_position(&self, quick_w: f32, quick_h: f32) -> Option<(i32, i32)> {
+        if self.ball_centered_show {
+            let (x, y) = monitor::get_cursor_pos()?;
+            let scale = monitor::get_scale_factor(x, y);
+            return self.calc_center((quick_w * scale).round() as i32, (quick_h * scale).round() as i32);
+        }
+
         // ── Path A/B/C: caret anchor (Win32 or UIA) ──
         if let Some(anchor) = crate::platform::text_input::get_text_input_anchor() {
             let scale = monitor::get_scale_factor(anchor.x, anchor.y);
-            let win_w = (QUICK_WINDOW_WIDTH * scale) as i32;
+            let win_w = (quick_w * scale) as i32;
             let win_h = (quick_h * scale) as i32;
             let area = monitor::get_monitor_work_area(anchor.x, anchor.y)?;
             let gap = (6.0 * scale).round() as i32;
@@ -4734,7 +4508,7 @@ impl WindowManager {
         // ── Cursor fallback ──
         let (cx, cy) = monitor::get_cursor_pos()?;
         let scale = monitor::get_scale_factor(cx, cy);
-        let win_w = (QUICK_WINDOW_WIDTH * scale) as i32;
+        let win_w = (quick_w * scale) as i32;
         let win_h = (quick_h * scale) as i32;
         let area = monitor::get_monitor_work_area(cx, cy)?;
         let pos = clamp_to_work_area(cx, cy, win_w, win_h, &area);
@@ -4757,27 +4531,13 @@ impl WindowManager {
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    pub fn set_sidebar_attachment(
-        &mut self,
-        attachment: std::rc::Rc<crate::platform::tag_window::Attachment>,
-    ) {
-        attachment.set_enabled(self.visible && self.sidebar_allowed);
-        self.sidebar_attachment = Some(attachment);
-    }
-
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    pub fn set_sidebar_allowed(&mut self, allowed: bool) {
-        self.sidebar_allowed = allowed;
-        if let Some(attachment) = &self.sidebar_attachment {
-            attachment.set_enabled(self.visible && allowed);
-        }
-    }
-
     // --- Public setters ---
 
     /// Store the raw window handle (HWND on Windows) for platform operations.
     #[cfg(target_os = "windows")]
     pub fn set_hwnd(&mut self, hwnd: isize) {
+        crate::platform::station_ball::configure_main(hwnd);
         self.hwnd = hwnd;
         if let Err(error) = crate::platform::ime::install(hwnd) {
             log::error!("Failed to initialize main window IME handling: {error}");
@@ -4800,6 +4560,29 @@ impl WindowManager {
         self._quick_subscription = Some(cx.subscribe(
             &view,
             |this, _view, event: &QuickPasteEvent, cx| match event {
+                QuickPasteEvent::Editor(mode) => {
+                    if let Some(panel) = this.quick_view.clone() {
+                        super::favorites_dialog::open(this.state.clone(), panel, mode.clone(), cx);
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                QuickPasteEvent::CaptureUrl => {
+                    if let Some(panel) = &this.quick_view {
+                        panel.update(cx, |panel, cx| panel.capture_browser_url(cx));
+                    }
+                }
+                QuickPasteEvent::Open(id) => {
+                    this.state.read(cx).open_favorite_target(*id);
+                    if !this.state.read(cx).settings.favorites_pinned {
+                        this.dismiss_quick_window(cx);
+                    }
+                }
+                QuickPasteEvent::AddToStation(id) => {
+                    if let Ok(Some(item)) = this.state.read(cx).db.get_by_id(*id) {
+                        this.add_clipboard_item_to_station(&item, cx);
+                        this.show_file_station(cx);
+                    }
+                }
                 QuickPasteEvent::Paste(id) => this.quick_paste_item(*id, cx),
                 QuickPasteEvent::PastePlain(id) => this.quick_paste_plain(*id, cx),
                 QuickPasteEvent::PasteAlt(id, mode) => {
@@ -4812,7 +4595,7 @@ impl WindowManager {
     #[cfg(target_os = "windows")]
     pub fn set_quick_hwnd(&mut self, hwnd: isize) {
         use windows_sys::Win32::Graphics::Dwm::{
-            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
         };
         self.quick_hwnd = hwnd;
         let hwnd = hwnd as *mut std::ffi::c_void;
@@ -5435,7 +5218,8 @@ impl WindowManager {
         self.surface_generation = self.surface_generation.wrapping_add(1);
         let generation = self.surface_generation;
         let ns_window = self.quick_ns_window;
-        let target_w = QUICK_WINDOW_WIDTH as f64;
+        let quick_w = quick_window_size(self.state.read(cx)).0;
+        let target_w = quick_w as f64;
         let target_h = height as f64;
 
         self._quick_restore_task = Some(cx.spawn(async move |weak_self, cx| {
@@ -5466,7 +5250,7 @@ impl WindowManager {
             let window_handle = this.update(cx, |wm, _cx| wm.quick_window).ok().flatten();
             if let Some(handle) = window_handle {
                 let _ = cx.update_window(handle, |_view, window, _cx| {
-                    window.resize(size(px(QUICK_WINDOW_WIDTH), px(height)));
+                    window.resize(size(px(quick_w), px(height)));
                 });
             }
             // Reposition through AppKit, outside the borrow for the same reason
@@ -5606,8 +5390,8 @@ impl WindowManager {
         #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_SHOWWINDOW,
+                HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_SHOWWINDOW, SetWindowPos,
             };
             let hwnd = self.hwnd as *mut std::ffi::c_void;
             if !hwnd.is_null() {
@@ -5643,9 +5427,6 @@ impl WindowManager {
         }
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(attachment) = &self.sidebar_attachment {
-            attachment.refresh();
-        }
         cx.emit(WindowManagerEvent::PinnedChanged(pinned));
     }
 
@@ -5660,8 +5441,8 @@ impl WindowManager {
         #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+                GWL_EXSTYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW,
                 WS_EX_TOOLWINDOW,
             };
 
@@ -5724,31 +5505,11 @@ impl WindowManager {
         self.apply_taskbar_visibility(hide, cx);
     }
 
-    /// Update tray menu texts when language changes.
-    pub fn update_tray_language(&mut self) {
-        if let Some(ref mut tray) = self.tray {
-            tray.update_language();
-        }
-    }
-
     pub fn set_position_mode(&mut self, mode: PositionMode) {
         self.position_mode = mode;
     }
 
     pub fn start_hotkey_recording(&mut self, cx: &mut Context<Self>) {
-        // Reject main hotkey recording when Win+V takeover is enabled.
-        if self.win_v_takeover_status != WinVTakeoverStatus::Disabled {
-            return;
-        }
-        if let Some(ref mut hk) = self.hotkey {
-            hk.unregister();
-            hk.start_recording();
-            self.start_recording_poll(cx);
-        }
-    }
-
-    /// Start recording the quick window hotkey.
-    pub fn start_quick_hotkey_recording(&mut self, cx: &mut Context<Self>) {
         if let Some(ref mut hk) = self.hotkey {
             hk.unregister();
             hk.start_recording();
@@ -5867,38 +5628,31 @@ impl WindowManager {
     pub fn start_item_hotkey_recording(&mut self, id: i64, format: String, cx: &mut Context<Self>) {
         self.recording_item_hotkey_id = Some(id);
         self.recording_item_hotkey_format = Some(format);
-        self.recording_latest_slot = None;
         if let Some(ref mut hk) = self.hotkey {
             hk.start_custom_recording();
             self.start_recording_poll(cx);
         }
+    }
+    pub fn is_recording_builtin(&self, id: i64) -> bool {
+        self.recording_item_hotkey_id == Some(id)
+    }
+    pub fn clear_builtin_hotkey(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.unregister_item_hotkey_if_set(id);
+        self.state.update(cx, |state, _| {
+            if id == crate::platform::hotkey::FILE_STATION_HOTKEY_ID {
+                state.settings.file_station_hotkey.clear();
+            } else if id == crate::platform::hotkey::CONTINUOUS_PASTE_HOTKEY_ID {
+                state.settings.continuous_paste_hotkey.clear();
+            }
+            state.settings.save();
+        });
+        self.cancel_custom_recording(cx);
+        cx.notify();
     }
 
     pub fn update_recording_item_hotkey_format(&mut self, format: String) {
         if self.recording_item_hotkey_id.is_some() {
             self.recording_item_hotkey_format = Some(format);
-        }
-    }
-
-    pub fn recording_latest_slot(&self) -> Option<usize> {
-        self.recording_latest_slot
-    }
-
-    /// Start recording a latest-N slot hotkey.
-    pub fn start_latest_slot_recording(&mut self, slot: usize, cx: &mut Context<Self>) {
-        self.recording_latest_slot = Some(slot);
-        self.recording_item_hotkey_id = None;
-        self.recording_item_hotkey_format = None;
-        if let Some(ref mut hk) = self.hotkey {
-            hk.start_custom_recording();
-            self.start_recording_poll(cx);
-        }
-    }
-
-    /// Unregister a latest-N slot hotkey (called from settings popup clear button).
-    pub fn unregister_latest_slot_hotkey(&mut self, slot: usize) {
-        if let Some(ref mut hk) = self.hotkey {
-            hk.unregister_latest_hotkey(slot);
         }
     }
 
@@ -5909,11 +5663,10 @@ impl WindowManager {
         }
     }
 
-    /// Cancel any custom recording (per-item or latest-N).
+    /// Cancel per-item or file-station shortcut recording.
     pub fn cancel_custom_recording(&mut self, cx: &mut Context<Self>) {
         self.recording_item_hotkey_id = None;
         self.recording_item_hotkey_format = None;
-        self.recording_latest_slot = None;
         if let Some(ref mut hk) = self.hotkey {
             hk.finish_recording();
             hk.register();
@@ -5929,7 +5682,6 @@ impl WindowManager {
             || self.state.read(cx).recording_quick_hotkey
             || self.recording_paste_shortcut_app.is_some()
             || self.recording_item_hotkey_id.is_some()
-            || self.recording_latest_slot.is_some()
             || self
                 .hotkey
                 .as_ref()
@@ -5942,7 +5694,6 @@ impl WindowManager {
         self.recording_paste_shortcut_app = None;
         self.recording_item_hotkey_id = None;
         self.recording_item_hotkey_format = None;
-        self.recording_latest_slot = None;
         self.state.update(cx, |state, _cx| {
             state.hotkey_recording = false;
             state.recording_quick_hotkey = false;
@@ -5983,32 +5734,24 @@ impl WindowManager {
             match hk.register_item_hotkey(id, hotkey) {
                 Ok(()) => {
                     state.update(cx, move |s, _cx| {
-                        s.update_item_hotkey(id, hotkey, format);
-                    });
-                }
-                Err(e) => {
-                    state.update(cx, |s, _cx| {
-                        s.toast_message = Some(e);
-                        s.toast_is_warning = true;
-                    });
-                }
-            }
-        }
-        self.cancel_custom_recording(cx);
-        cx.emit(WindowManagerEvent::HotkeyRecordingComplete);
-        cx.notify();
-    }
-
-    /// Register the latest-N slot hotkey that was just recorded.
-    fn commit_latest_hotkey(&mut self, slot: usize, hotkey: &str, cx: &mut Context<Self>) {
-        let state = self.state.clone();
-        if let Some(ref mut hk) = self.hotkey {
-            match hk.register_latest_hotkey(slot, hotkey) {
-                Ok(()) => {
-                    state.update(cx, |s, _cx| {
-                        if slot < s.settings.latest_hotkeys.len() {
-                            s.settings.latest_hotkeys[slot].hotkey = hotkey.to_string();
+                        if id == crate::platform::hotkey::FILE_STATION_HOTKEY_ID {
+                            let previous = s.settings.file_station_hotkey.clone();
+                            s.settings.move_hotkey_priority(&previous, hotkey);
+                            s.settings.file_station_hotkey = hotkey.to_string();
                             s.settings.save();
+                        } else if id == crate::platform::hotkey::CONTINUOUS_PASTE_HOTKEY_ID {
+                            let previous = s.settings.continuous_paste_hotkey.clone();
+                            s.settings.move_hotkey_priority(&previous, hotkey);
+                            s.settings.continuous_paste_hotkey = hotkey.to_string();
+                            s.settings.save();
+                        } else {
+                            if let Ok(bindings) = s.db.get_all_custom_item_hotkeys() {
+                                if let Some((_, previous)) = bindings.into_iter().find(|(item, _)| *item == id) {
+                                    s.settings.move_hotkey_priority(&previous, hotkey);
+                                    s.settings.save();
+                                }
+                            }
+                            s.update_item_hotkey(id, hotkey, format);
                         }
                     });
                 }
@@ -6063,85 +5806,15 @@ impl WindowManager {
         }
     }
 
-    pub fn toggle_transfer_station(&mut self, cx: &mut Context<Self>) {
-        let settings = self.state.update(cx, |state, _cx| {
-            if state.settings.transfer_station_enabled && state.transfer_busy {
-                state.toast_message = Some(I18nKey::TransferBusy.text().into());
-                return state.settings.clone();
-            }
-            let has_backend = state
-                .settings
-                .sync_backends
-                .iter()
-                .any(|backend| backend.enabled);
-            if !state.settings.transfer_station_enabled && !has_backend {
-                state.toast_message = Some(I18nKey::TransferNoBackend.text().into());
-                return state.settings.clone();
-            }
-            state.settings.transfer_station_enabled = !state.settings.transfer_station_enabled;
-            if state.settings.transfer_station_enabled
-                && !state.settings.sync_backends.iter().any(|backend| {
-                    backend.enabled && backend.id == state.settings.transfer_backend_id
-                })
-            {
-                state.settings.transfer_backend_id = state
-                    .settings
-                    .sync_backends
-                    .iter()
-                    .find(|backend| backend.enabled)
-                    .map(|backend| backend.id.clone())
-                    .unwrap_or_default();
-            }
-            if !state.settings.transfer_station_enabled {
-                state.transfer_filter_active = false;
-                state.pending_transfer_commands.clear();
-                state.pending_transfer_downloads.clear();
-                state.pending_transfer_uploads.clear();
-            }
+    pub fn toggle_sync_on_startup(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.state.update(cx, |state, _cx| {
+            state.settings.sync_on_startup = !state.settings.sync_on_startup;
             state.settings.save();
-            state.settings.clone()
+            state.sync.on_startup = state.settings.sync_on_startup;
+            state.settings.sync_on_startup
         });
-        self.transfer_service.reload_from_settings(&settings);
+        self.sync_service.set_sync_on_startup(enabled);
         cx.emit(WindowManagerEvent::SyncChanged);
-        cx.emit(WindowManagerEvent::ClipboardChanged);
-    }
-
-    pub fn set_transfer_retention_days(&mut self, days: u32, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, _cx| {
-            state.settings.transfer_retention_days = days;
-            state.settings.save();
-        });
-        cx.emit(WindowManagerEvent::SyncChanged);
-    }
-
-    pub fn set_transfer_backend(&mut self, id: &str, cx: &mut Context<Self>) {
-        let settings = self.state.update(cx, |state, _cx| {
-            if state.transfer_busy && state.settings.transfer_backend_id != id {
-                state.toast_message = Some(I18nKey::TransferBusy.text().into());
-                return state.settings.clone();
-            }
-            if state
-                .settings
-                .sync_backends
-                .iter()
-                .any(|backend| backend.enabled && backend.id == id)
-            {
-                state.settings.transfer_backend_id = id.to_string();
-                state.transfer_entries.clear();
-                state.pending_transfer_downloads.clear();
-                state.pending_transfer_uploads.clear();
-                if state.transfer_filter_active {
-                    state
-                        .pending_transfer_commands
-                        .push_back(crate::services::transfer_station::TransferCommand::Refresh);
-                }
-                state.settings.save();
-            }
-            state.settings.clone()
-        });
-        self.transfer_service.reload_from_settings(&settings);
-        cx.emit(WindowManagerEvent::SyncChanged);
-        cx.emit(WindowManagerEvent::ClipboardChanged);
     }
 
     pub fn toggle_sync_favorites_only(&mut self, cx: &mut Context<Self>) {
@@ -6245,7 +5918,6 @@ impl WindowManager {
                 device_name: String::new(),
                 last_sync_at: String::new(),
                 last_item_count: 0,
-                last_tag_count: 0,
                 sync_interval_secs: Some(60),
                 webdav_url: String::new(),
                 webdav_root_url: String::new(),
@@ -6269,7 +5941,6 @@ impl WindowManager {
                 device_name: crate::services::backends::local_folder::hostname(),
                 last_sync_at: String::new(),
                 last_item_count: 0,
-                last_tag_count: 0,
                 sync_interval_secs: Some(600),
                 webdav_url: url,
                 webdav_root_url: form.root_url.trim().trim_end_matches('/').to_string(),
@@ -6377,9 +6048,9 @@ impl WindowManager {
         #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, GWLP_WNDPROC,
-                GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-                WS_MAXIMIZEBOX,
+                GWL_STYLE, GWLP_WNDPROC, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowLongW,
+                SetWindowPos, WS_MAXIMIZEBOX,
             };
 
             BLOCK_SYSTEM_WINDOW_BEHAVIORS.store(block, Ordering::Release);
@@ -6454,280 +6125,6 @@ impl WindowManager {
     // ─── Update ──────────────────────────────────────────────────────────────
 
     /// Poll the shared update state from background threads and emit events.
-    fn poll_update(&mut self, cx: &mut Context<Self>) {
-        // Read the phase first, then publish any resolved metadata before
-        // exposing ReadyToRestart. A worker publishes metadata before phases.
-        let current = self.pending_update_phase.lock().ok().and_then(|mut phase| {
-            if *phase == update::UpdatePhase::Idle {
-                None
-            } else {
-                Some(std::mem::replace(&mut *phase, update::UpdatePhase::Idle))
-            }
-        });
-        if let Ok(mut pending) = self.pending_download_info.lock() {
-            if let Some(info) = pending.take() {
-                self.state
-                    .update(cx, |s, _| s.update_available = Some(info));
-            }
-        }
-        if let Some(current) = current {
-            if current == update::UpdatePhase::UpToDate {
-                self.state.update(cx, |s, _| s.update_available = None);
-                if let Some(ref mut tray) = self.tray {
-                    tray.set_update_available(false);
-                }
-            }
-            self.state
-                .update(cx, |s, _| s.update_phase = current.clone());
-            cx.emit(WindowManagerEvent::UpdateProgress(current));
-        }
-
-        // 2. Check restart installer result (non-blocking — see do_update_restart)
-        let is_installing = self.state.read(cx).update_phase == update::UpdatePhase::Installing;
-        let restart_result: Option<Result<(), String>> = if is_installing {
-            self.pending_restart_result
-                .lock()
-                .ok()
-                .and_then(|mut p| p.take())
-        } else {
-            None
-        };
-        if let Some(result) = restart_result {
-            match result {
-                Ok(()) => {
-                    log::info!("Windows silent update installer launched");
-                    self.prepare_shutdown(cx);
-                    cx.quit();
-                    return; // Don't continue polling after quit
-                }
-                Err(error) => {
-                    log::error!("Failed to launch prepared update: {error}");
-                    let message = update::user_message_for_kind(update::UpdateErrorKind::Launch);
-                    self.state.update(cx, |state, _| {
-                        state.update_phase = update::UpdatePhase::Error(message.clone())
-                    });
-                    cx.emit(WindowManagerEvent::UpdateProgress(
-                        update::UpdatePhase::Error(message),
-                    ));
-                }
-            }
-        }
-
-        // 3. Read update info from background thread
-        if let Ok(mut pending) = self.pending_update.lock() {
-            if let Some(info) = pending.take() {
-                log::info!(
-                    "Update available: {} -> {}",
-                    env!("CARGO_PKG_VERSION"),
-                    info.latest_version
-                );
-                self.state
-                    .update(cx, |s, _| s.update_available = Some(info.clone()));
-                // Update tray red dot
-                if let Some(ref mut tray) = self.tray {
-                    tray.set_update_available(true);
-                }
-                cx.emit(WindowManagerEvent::UpdateAvailable);
-            }
-        }
-
-        // 4. Periodic check: use the software update frequency and persist
-        // attempt time, so offline restarts do not repeatedly surface errors.
-        let settings = self.state.read(cx).settings.clone();
-        if settings.auto_check_updates
-            && !self.update_check_running.load(Ordering::Acquire)
-            && update::scheduled_update_check_due(
-                &settings.update_last_check_at,
-                chrono::Utc::now(),
-            )
-        {
-            self.start_scheduled_update_check(cx);
-        }
-    }
-
-    /// Start an update check (manual or periodic). Spawns a background thread.
-    pub fn start_update_check(&mut self, cx: &mut Context<Self>) {
-        self.start_update_check_with_mode(UpdateCheckMode::Manual, cx);
-    }
-
-    fn start_scheduled_update_check(&mut self, cx: &mut Context<Self>) {
-        self.start_update_check_with_mode(UpdateCheckMode::Scheduled, cx);
-    }
-
-    fn start_update_check_with_mode(&mut self, mode: UpdateCheckMode, cx: &mut Context<Self>) {
-        if matches!(
-            self.state.read(cx).update_phase,
-            update::UpdatePhase::Checking
-                | update::UpdatePhase::UpdateAvailable
-                | update::UpdatePhase::Downloading { .. }
-                | update::UpdatePhase::Verifying
-                | update::UpdatePhase::Installing
-                | update::UpdatePhase::ReadyToRestart
-        ) {
-            return;
-        }
-        if self
-            .update_check_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        // Update channel defaults to "auto": both channels are queried and the
-        // newest version either can serve is used. It is an advanced override and
-        // deliberately not exposed in the settings UI.
-        let channel =
-            update::UpdateChannel::from_setting(&self.state.read(cx).settings.update_channel);
-        self.state.update(cx, |s, _| {
-            s.settings.update_last_check_at = chrono::Utc::now().to_rfc3339();
-            s.settings.save();
-            if mode == UpdateCheckMode::Manual {
-                s.update_phase = update::UpdatePhase::Checking;
-            }
-        });
-        if mode == UpdateCheckMode::Manual {
-            cx.emit(WindowManagerEvent::UpdateProgress(
-                update::UpdatePhase::Checking,
-            ));
-        }
-
-        let pending = self.pending_update.clone();
-        let pending_phase = self.pending_update_phase.clone();
-        let running = self.update_check_running.clone();
-        std::thread::spawn(move || {
-            let checker =
-                update::UpdateChecker::new(env!("CARGO_PKG_VERSION"), "Ruszero01", "clippi");
-            log::info!("[wm] update check started (channel: {channel:?})");
-            let result = checker.check_full(channel);
-            match result {
-                Ok(Some(info)) => {
-                    log::info!(
-                        "[wm] update available: {} (source: {:?})",
-                        info.latest_version,
-                        info.source
-                    );
-                    if let Ok(mut p) = pending.lock() {
-                        *p = Some(info);
-                    }
-                    if let Ok(mut phase) = pending_phase.lock() {
-                        *phase = update::UpdatePhase::UpdateAvailable;
-                    }
-                }
-                Ok(None) => {
-                    if let Ok(mut phase) = pending_phase.lock() {
-                        *phase = update::UpdatePhase::UpToDate;
-                    }
-                }
-                Err(error) => {
-                    log::warn!(
-                        "[wm] update check failed ({:?}): {}",
-                        error.kind(),
-                        error.detail()
-                    );
-                    if mode == UpdateCheckMode::Manual {
-                        if let Ok(mut phase) = pending_phase.lock() {
-                            *phase = update::UpdatePhase::Error(error.user_message());
-                        }
-                    } else if !error.is_network_failure() {
-                        log::warn!("[wm] scheduled update check suppressed UI error");
-                    }
-                }
-            }
-            running.store(false, Ordering::Release);
-        });
-    }
-
-    /// Start downloading, verifying, and preparing an update.
-    pub fn start_update_download(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.state.read(cx).update_phase,
-            update::UpdatePhase::Checking
-                | update::UpdatePhase::Downloading { .. }
-                | update::UpdatePhase::Verifying
-                | update::UpdatePhase::Installing
-                | update::UpdatePhase::ReadyToRestart
-        ) {
-            return;
-        }
-        if self.state.read(cx).update_available.is_none() {
-            return;
-        }
-        let channel =
-            update::UpdateChannel::from_setting(&self.state.read(cx).settings.update_channel);
-
-        self.state
-            .update(cx, |s, _| s.update_phase = update::UpdatePhase::Checking);
-        cx.emit(WindowManagerEvent::UpdateProgress(
-            update::UpdatePhase::Checking,
-        ));
-
-        let pending_phase = self.pending_update_phase.clone();
-        let pending_phase_err = self.pending_update_phase.clone();
-        let pending_download_info = self.pending_download_info.clone();
-        std::thread::spawn(move || {
-            let result = crate::services::updater::download_latest_and_prepare(
-                channel,
-                move |phase| {
-                    if let Ok(mut p) = pending_phase.lock() {
-                        *p = phase;
-                    }
-                },
-                move |info| {
-                    if let Ok(mut pending) = pending_download_info.lock() {
-                        *pending = Some(info);
-                    }
-                },
-            );
-            if let Err(e) = result {
-                log::error!("[wm] update download/prepare failed: {e}");
-                if let Ok(mut p) = pending_phase_err.lock() {
-                    *p = update::UpdatePhase::Error(update::summarize_update_error(&e));
-                }
-            }
-        });
-    }
-
-    /// Launch the prepared platform installer (non-blocking).
-    ///
-    /// Spawns the installer in a background thread and sets the phase to
-    /// `Installing`. The result is picked up by `poll_update` so the UI
-    /// stays responsive while waiting for the UAC dialog or platform prompt.
-    pub fn do_update_restart(&mut self, cx: &mut Context<Self>) {
-        let Some(info) = self.state.read(cx).update_available.clone() else {
-            log::error!("do_update_restart called but update_available is None");
-            return;
-        };
-
-        self.state
-            .update(cx, |s, _| s.update_phase = update::UpdatePhase::Installing);
-        cx.emit(WindowManagerEvent::UpdateProgress(
-            update::UpdatePhase::Installing,
-        ));
-
-        #[cfg(target_os = "windows")]
-        {
-            let hwnd = self.hwnd;
-            let pending = self.pending_restart_result.clone();
-            std::thread::spawn(move || {
-                let result = crate::services::updater::launch_prepared_update(&info, hwnd);
-                if let Ok(mut p) = pending.lock() {
-                    *p = Some(result);
-                }
-            });
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let pending = self.pending_restart_result.clone();
-            std::thread::spawn(move || {
-                let result = crate::services::updater::launch_prepared_update(&info, 0);
-                if let Ok(mut p) = pending.lock() {
-                    *p = Some(result);
-                }
-            });
-        }
-    }
-
     /// Release platform resources on shutdown.
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
@@ -6824,6 +6221,7 @@ impl WindowManager {
         self.maintenance_job_running = true;
 
         std::thread::spawn(move || {
+            let _wake = crate::services::poll_loop::WakeOnDrop;
             let result = match crate::core::db::Database::open(&db_path.to_string_lossy()) {
                 Ok(db) => {
                     let stats = crate::core::cache_cleanup::run_cleanup_with_options(
@@ -7075,5 +6473,20 @@ mod native_dialog_tests {
         drop(next);
         let until = state.resume_after.get().unwrap();
         assert!(!state.is_suppressed(until + Duration::from_millis(1)));
+    }
+}
+
+#[cfg(test)]
+mod home_reset_tests {
+    use super::reset_home_for_main_show;
+
+    #[test]
+    fn ordinary_summons_follow_the_setting_and_explicit_pages_take_precedence() {
+        // Hotkey and tray Show use the same normal-summon path, whether hidden
+        // or already visible. Opening Settings or File Station is directed.
+        assert!(reset_home_for_main_show(true, false));
+        assert!(!reset_home_for_main_show(false, false));
+        assert!(!reset_home_for_main_show(true, true));
+        assert!(!reset_home_for_main_show(false, true));
     }
 }

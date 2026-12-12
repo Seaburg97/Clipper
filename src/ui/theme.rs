@@ -188,14 +188,8 @@ impl ClippiTheme {
 
 static SYSTEM_ACCENT: std::sync::Mutex<Option<Rgba>> = std::sync::Mutex::new(None);
 
-/// Called on the GPUI main thread at startup and by the existing poll loop.
+/// Called on the GPUI main thread at startup and after system appearance events.
 pub fn refresh_system_accent() -> bool {
-    static LAST_READ: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST_READ.lock().expect("system accent timer poisoned");
-    if last.is_some_and(|time| time.elapsed() < std::time::Duration::from_secs(1)) {
-        return false;
-    }
-    *last = Some(std::time::Instant::now());
     let color = crate::platform::accent::read_system_accent();
     let mut cached = SYSTEM_ACCENT.lock().expect("system accent cache poisoned");
     let changed = *cached != color;

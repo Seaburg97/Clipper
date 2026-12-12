@@ -19,21 +19,15 @@ use crate::core::types::{
 };
 use crate::state::app::AppState;
 
-use super::clipboard_card::{estimate_card_height, ClipboardCard, CARD_TOOLBAR_HEIGHT};
-use super::components::reorder::DragAutoScroll;
+use super::clipboard_card::{estimate_card_height, ClipboardCard};
 use super::font::sx;
 use super::hover_toolbar::ToolbarBounds;
 use super::search_box::SearchBox;
-use super::tag_picker::TagState;
 use super::theme::ClippiTheme;
 
 const CLIPBOARD_ROW_VERTICAL_SPACE: f32 = 12.0;
 const CLIPBOARD_BOTTOM_SCROLL_INSET: f32 = 36.0;
 const CLIPBOARD_SCROLLBAR_WIDTH: f32 = 16.0;
-const TAG_PICKER_WIDTH: f32 = 304.0;
-const TAG_PICKER_CARD_ANCHOR_Y: f32 = 10.0;
-const TAG_PICKER_FALLBACK_X: f32 = 400.0;
-const TAG_PICKER_FALLBACK_Y: f32 = 80.0;
 
 fn additive_selection_modifier(modifiers: Modifiers) -> bool {
     modifiers.control || modifiers.secondary()
@@ -145,6 +139,7 @@ pub(crate) enum ConfirmDialogState {
 pub enum ClipboardListEvent {
     OpenEdit(i64),
     RequestHide,
+    RequestMoreHistory(u64),
 }
 
 /// Modifier kind for a modified double-click paste candidate.
@@ -387,6 +382,7 @@ pub struct ClipboardListView {
     /// cached heights are recomputed on the next refresh.
     sizes_font_scale: f32,
     scroll_handle: VirtualListScrollHandle,
+    page_request_queued: bool,
     focus_handle: FocusHandle,
     selected_ids: Vec<i64>,
     selected_index: Option<usize>,
@@ -398,6 +394,7 @@ pub struct ClipboardListView {
     // --- Hover tracking ---
     hovered_index: Option<usize>,
     toolbar_bounds: ToolbarBounds,
+    active_preview: super::clipboard_preview::ActivePreview,
     hover_scroll_y: Pixels,
     hover_viewport: Bounds<Pixels>,
     hover_blocked: bool,
@@ -408,11 +405,6 @@ pub struct ClipboardListView {
     context_menu_y: f32,
     context_menu_item: Option<ClipboardItem>,
     context_menu_is_batch: bool,
-    tag_picker_visible: bool,
-    tag_picker_x: f32,
-    tag_picker_y: f32,
-    tag_picker_item_id: i64,
-    tag_picker_is_batch: bool,
     // --- Cached selected count ---
     pub(crate) selected_count: usize,
     // --- Note editing state ---
@@ -421,10 +413,6 @@ pub struct ClipboardListView {
     /// Shared InputState entity for the inline note editor.
     /// Created once at init, value is updated when editing starts.
     note_input: Entity<InputState>,
-    /// Shared InputState for the tag picker's create-tag input.
-    tag_create_input: Entity<InputState>,
-    /// Scroll offset of the tag picker's tag grid, driven during a reorder drag.
-    tag_picker_scroll: DragAutoScroll,
     /// Per-list image cache so card thumbnails/icons can be released on hide.
     image_cache: Entity<RetainAllImageCache>,
     /// Active confirmation dialog (None = hidden).
@@ -433,7 +421,6 @@ pub struct ClipboardListView {
     /// (including the empty-item clear during window hide).
     last_selected_id: Option<i64>,
     theme: ClippiTheme,
-    last_lang_version: u64,
     /// WindowManager entity for hotkey recording coordination.
     window_manager: Entity<crate::ui::window_manager::WindowManager>,
     /// ID of item currently in hotkey-recording mode (-1 = none).
@@ -464,6 +451,7 @@ impl ClipboardListView {
             card_height_mode,
             sizes_font_scale: crate::ui::font::scale(),
             scroll_handle: VirtualListScrollHandle::new(),
+            page_request_queued: false,
             focus_handle: cx.focus_handle(),
             selected_ids: Vec::new(),
             selected_index: None,
@@ -471,6 +459,7 @@ impl ClipboardListView {
             state,
             search_bar: None,
             hovered_index: None,
+            active_preview: Default::default(),
             toolbar_bounds: Rc::new(Cell::new(None)),
             hover_scroll_y: px(0.),
             hover_viewport: Bounds::default(),
@@ -481,25 +470,15 @@ impl ClipboardListView {
             context_menu_y: 0.0,
             context_menu_item: None,
             context_menu_is_batch: false,
-            tag_picker_visible: false,
-            tag_picker_x: 0.0,
-            tag_picker_y: 0.0,
-            tag_picker_item_id: -1,
-            tag_picker_is_batch: false,
             selected_count: 0,
             editing_note_id: -1,
             note_input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(I18nKey::ListNotePlaceholder.text())
             }),
-            tag_create_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(I18nKey::TagCreatePlaceholder.text())
-            }),
-            tag_picker_scroll: DragAutoScroll::new(),
             image_cache: RetainAllImageCache::new(cx),
             confirm_dialog: None,
             last_selected_id: None,
             theme,
-            last_lang_version: crate::core::i18n::lang_version(),
             window_manager,
             recording_hotkey_id: -1,
             recording_hotkey_format: String::new(),
@@ -508,13 +487,27 @@ impl ClipboardListView {
         }
     }
 
+    pub fn dismiss_preview(&mut self, cx: &mut Context<Self>) {
+        super::clipboard_preview::dismiss(&self.active_preview, cx);
+    }
+
     pub fn set_items(&mut self, items: Vec<ClipboardItem>, cx: &mut Context<Self>) {
+        let started = std::time::Instant::now();
+        crate::platform::util::log_process_memory("clipboard_list.set_items.before");
+        self.page_request_queued = false;
+        super::clipboard_preview::dismiss(&self.active_preview, cx);
         self.state
             .update(cx, |state, _| state.clear_usage_sync_request());
         self.pending_images = self.state.read(cx).pending_images.clone();
         let combined = self.combined_with_pending(items);
         self.toolbar_bounds.set(None);
+        let sizing_started = std::time::Instant::now();
         self.item_sizes = Rc::new(Self::compute_sizes(&combined, &self.card_height_mode));
+        log::info!(
+            "clipboard list set_items count={} compute_sizes_ms={}",
+            combined.len(),
+            sizing_started.elapsed().as_millis(),
+        );
         self.sizes_font_scale = crate::ui::font::scale();
         // --- Persist current selection before swap (survives empty-item clears ---
         // --- during window hide, when hide() emits ClipboardChanged).         ---
@@ -562,6 +555,12 @@ impl ClipboardListView {
                 self.select_index_without_scroll(idx, cx);
             }
         }
+        log::info!(
+            "clipboard list set_items done count={} total_ms={}",
+            self.items.len(),
+            started.elapsed().as_millis(),
+        );
+        crate::platform::util::log_process_memory("clipboard_list.set_items.after");
         cx.notify();
     }
 
@@ -610,6 +609,7 @@ impl ClipboardListView {
     /// separate Vec for virtual scrolling. Without clearing both, hidden
     /// windows can retain large clipboard payloads until the next reload.
     pub fn release_items_for_hide(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_preview(cx);
         if let Some(idx) = self.selected_index {
             if let Some(item) = self.items.get(idx) {
                 self.last_selected_id = Some(item.id);
@@ -629,12 +629,11 @@ impl ClipboardListView {
         self.modified_double_click_candidate = None;
         self.context_menu_visible = false;
         self.context_menu_item = None;
-        self.tag_picker_visible = false;
-        self.tag_picker_item_id = -1;
         self.confirm_dialog = None;
         self.editing_note_id = -1;
         self.escape_consumed_inline = false;
         self.image_cache = RetainAllImageCache::new(cx);
+        self.page_request_queued = false;
         cx.notify();
     }
 
@@ -645,6 +644,7 @@ impl ClipboardListView {
     /// deleted/removed items are repaired so the list never keeps a dead
     /// multi-select state.
     pub(crate) fn sync_items_from_state(&mut self, cx: &mut Context<Self>) {
+        self.page_request_queued = false;
         self.state
             .update(cx, |state, _| state.clear_usage_sync_request());
         let app_items = self.state.read(cx).visible_items();
@@ -1421,76 +1421,10 @@ impl ClipboardListView {
         }
     }
 
-    /// Open the tag picker from keyboard actions, anchored to the selected row.
-    pub(crate) fn action_show_tag_picker(&mut self, cx: &mut Context<Self>) {
-        if self.has_any_panel_or_editing() {
-            return;
-        }
-
-        let Some(selected_index) = self.selected_index else {
-            return;
-        };
-
-        let Some(item) = self.items.get(selected_index) else {
-            return;
-        };
-
-        let y = self
-            .selected_item_tag_picker_y(selected_index)
-            .unwrap_or(TAG_PICKER_FALLBACK_Y);
-
-        let is_batch = self.selected_count > 1;
-        let item_id = if is_batch { -1 } else { item.id };
-        self.open_tag_picker(is_batch, item_id, y, cx);
-    }
-
-    fn open_tag_picker(
-        &mut self,
-        is_batch: bool,
-        item_id: i64,
-        anchor_y: f32,
-        cx: &mut Context<Self>,
-    ) {
-        self.tag_picker_visible = true;
-        self.tag_picker_x = self.fixed_tag_picker_x();
-        self.tag_picker_y = anchor_y;
-        self.tag_picker_is_batch = is_batch;
-        self.tag_picker_item_id = if is_batch { -1 } else { item_id };
-        // Every picker session opens on the first rows, whatever the old one scrolled to.
-        self.tag_picker_scroll.reset();
-        cx.notify();
-    }
-
-    fn fixed_tag_picker_x(&self) -> f32 {
-        let list_bounds = self.scroll_handle.bounds();
-        if list_bounds.size.width <= px(0.) {
-            return TAG_PICKER_FALLBACK_X;
-        }
-
-        f32::from(list_bounds.left()) + (f32::from(list_bounds.size.width) - TAG_PICKER_WIDTH) / 2.0
-    }
-
-    fn selected_item_tag_picker_y(&self, selected_index: usize) -> Option<f32> {
-        let list_bounds = self.scroll_handle.bounds();
-        if list_bounds.size.width <= px(0.) || list_bounds.size.height <= px(0.) {
-            return None;
-        }
-
-        let row_top = self
-            .item_sizes
-            .iter()
-            .take(selected_index)
-            .map(|size| f32::from(size.height))
-            .sum::<f32>();
-        let scroll_y = f32::from(self.scroll_handle.offset().y);
-        let y = f32::from(list_bounds.top()) + row_top + scroll_y + TAG_PICKER_CARD_ANCHOR_Y;
-
-        Some(y)
-    }
-
     pub(crate) fn set_hover_blocked(&mut self, blocked: bool, cx: &mut Context<Self>) {
         if self.hover_blocked != blocked {
             self.hover_blocked = blocked;
+            super::clipboard_preview::dismiss(&self.active_preview, cx);
             self.hovered_index = None;
             self.toolbar_bounds.set(None);
             cx.notify();
@@ -1503,6 +1437,7 @@ impl ClipboardListView {
     fn refresh_pointer_hover(&mut self, window: &Window, cx: &mut Context<Self>) {
         let scroll_y = self.scroll_handle.offset().y;
         if scroll_y != self.hover_scroll_y {
+            super::clipboard_preview::dismiss(&self.active_preview, cx);
             self.toolbar_bounds.set(None);
             self.hover_scroll_y = scroll_y;
         }
@@ -1533,6 +1468,7 @@ impl ClipboardListView {
                 )
             };
         if next != self.hovered_index {
+            super::clipboard_preview::dismiss(&self.active_preview, cx);
             self.hovered_index = next;
             self.toolbar_bounds.set(None);
             cx.notify();
@@ -1540,12 +1476,6 @@ impl ClipboardListView {
         if next.is_some() {
             self.last_hover_pos = Some(pointer);
         }
-    }
-
-    fn pointer_tag_picker_y(&self) -> f32 {
-        self.last_hover_pos
-            .map(|p| f32::from(p.y))
-            .unwrap_or(TAG_PICKER_FALLBACK_Y)
     }
 
     fn selected_transfer_hashes(&self) -> Vec<String> {
@@ -1710,20 +1640,36 @@ impl ClipboardListView {
         self.context_menu_item.as_ref()
     }
 
+    pub fn open_context_menu_for_item(
+        &mut self,
+        item: ClipboardItem,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.items.iter().position(|candidate| candidate.id == item.id);
+        self.selected_ids.clear();
+        self.selected_ids.push(item.id);
+        self.selected_index = index;
+        self.anchor_index = index;
+        self.selected_count = 1;
+        self.context_menu_item = Some(item.clone());
+        self.context_menu_is_batch = false;
+        self.context_menu_visible = true;
+        self.context_menu_x = 24.;
+        self.context_menu_y = 80.;
+        self.state.update(cx, |state, _| state.select_single(item.id));
+        cx.notify();
+    }
+
     pub fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
         self.context_menu_visible = false;
         self.context_menu_item = None;
         self.hovered_index = None;
         cx.notify();
     }
-
-    /// Dismiss all floating panels (context menu, tag picker).
     pub fn dismiss_all_panels(&mut self, cx: &mut Context<Self>) {
         self.context_menu_visible = false;
         self.context_menu_item = None;
         self.hovered_index = None;
-        self.tag_picker_visible = false;
-        self.tag_picker_item_id = -1;
         cx.notify();
     }
 
@@ -1731,131 +1677,9 @@ impl ClipboardListView {
     /// When true, Enter key should NOT trigger paste.
     pub(crate) fn has_any_panel_or_editing(&self) -> bool {
         self.context_menu_visible
-            || self.tag_picker_visible
             || self.confirm_dialog.is_some()
             || self.editing_note_id > 0
             || self.recording_hotkey_id > 0
-    }
-
-    pub fn tag_picker_visible(&self) -> bool {
-        self.tag_picker_visible
-    }
-
-    pub fn tag_picker_position(&self) -> (f32, f32) {
-        (self.tag_picker_x, self.tag_picker_y)
-    }
-
-    pub fn tag_picker_is_batch(&self) -> bool {
-        self.tag_picker_is_batch
-    }
-
-    pub fn tag_create_input(&self) -> &Entity<InputState> {
-        &self.tag_create_input
-    }
-
-    pub fn tag_picker_scroll(&self) -> &DragAutoScroll {
-        &self.tag_picker_scroll
-    }
-
-    pub fn hide_tag_picker(&mut self, cx: &mut Context<Self>) {
-        self.tag_picker_visible = false;
-        self.tag_picker_item_id = -1;
-        cx.notify();
-    }
-
-    fn show_context_menu_tag_picker(&mut self, cx: &mut Context<Self>) {
-        let item_id = self.context_menu_item.as_ref().map_or(-1, |item| item.id);
-        self.open_tag_picker(self.context_menu_is_batch, item_id, self.context_menu_y, cx);
-    }
-
-    fn show_hover_tag_picker(&mut self, is_batch: bool, cx: &mut Context<Self>) {
-        let item_id = if is_batch {
-            -1
-        } else {
-            let Some(index) = self.hovered_index else {
-                return;
-            };
-            self.items.get(index).map_or(-1, |item| item.id)
-        };
-        if !is_batch && item_id <= 0 {
-            return;
-        }
-
-        self.open_tag_picker(is_batch, item_id, self.pointer_tag_picker_y(), cx);
-    }
-
-    pub fn tag_picker_rows(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Vec<(crate::core::types::TagInfo, TagState)> {
-        let app_state = self.state.read(cx);
-        app_state
-            .tags
-            .iter()
-            .map(|tag| {
-                let state = if self.tag_picker_is_batch {
-                    let selected_items: Vec<&ClipboardItem> = self
-                        .items
-                        .iter()
-                        .filter(|item| self.selected_ids.contains(&item.id))
-                        .collect();
-                    let selected_len = selected_items.len();
-                    let tagged_count = selected_items
-                        .iter()
-                        .filter(|item| item.tags.iter().any(|item_tag| item_tag.id == tag.id))
-                        .count();
-                    if selected_len > 0 && tagged_count == selected_len {
-                        TagState::All
-                    } else if tagged_count > 0 {
-                        TagState::Partial
-                    } else {
-                        TagState::None
-                    }
-                } else {
-                    self.items
-                        .iter()
-                        .find(|item| item.id == self.tag_picker_item_id)
-                        .filter(|item| item.tags.iter().any(|item_tag| item_tag.id == tag.id))
-                        .map_or(TagState::None, |_| TagState::All)
-                };
-                (tag.clone(), state)
-            })
-            .collect()
-    }
-
-    pub fn toggle_picker_tag(&mut self, tag_id: i64, state: TagState, cx: &mut Context<Self>) {
-        let target_id = self.tag_picker_item_id;
-        if self.tag_picker_is_batch {
-            let ids = self.selected_ids.clone();
-            if state == TagState::None {
-                self.state
-                    .update(cx, |s, _cx| s.batch_add_tag(&ids, tag_id));
-            } else {
-                self.state
-                    .update(cx, |s, _cx| s.batch_remove_tag(&ids, tag_id));
-            }
-        } else if target_id > 0 {
-            self.state
-                .update(cx, |s, _cx| s.toggle_item_tag(target_id, tag_id));
-        }
-        self.sync_items_from_state(cx);
-    }
-
-    pub fn create_tag_from_picker(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.state.update(cx, |s, _cx| s.create_tag(name));
-        self.sync_items_from_state(cx);
-    }
-
-    pub fn clear_picker_tags(&mut self, cx: &mut Context<Self>) {
-        let target_id = self.tag_picker_item_id;
-        if self.tag_picker_is_batch {
-            let ids = self.selected_ids.clone();
-            self.state.update(cx, |s, _cx| s.clear_tags_for_items(&ids));
-            self.hide_tag_picker(cx);
-        } else if target_id > 0 {
-            self.state.update(cx, |s, _cx| s.clear_item_tags(target_id));
-        }
-        self.sync_items_from_state(cx);
     }
 
     /// Keep an affected item selected and visible when an operation explicitly
@@ -1923,8 +1747,6 @@ impl ClipboardListView {
     fn start_hotkey_recording(&mut self, id: i64, _window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu_visible = false;
         self.context_menu_item = None;
-        self.tag_picker_visible = false;
-        self.tag_picker_item_id = -1;
         self.confirm_dialog = None;
         self.hovered_index = None;
         let format = self
@@ -2167,10 +1989,9 @@ impl ClipboardListView {
             }
             "upload_to_transfer" => {
                 if let Some(ref item) = self.context_menu_item {
-                    let item_id = item.id;
-                    self.state
-                        .update(cx, |s, _cx| s.upload_to_transfer_station(item_id));
-                    self.sync_items_from_state(cx);
+                    self.window_manager.update(cx, |wm, cx| {
+                        wm.add_clipboard_item_to_station(item, cx);
+                    });
                 }
             }
             "download_transfer" => {
@@ -2196,7 +2017,7 @@ impl ClipboardListView {
             "toggle_transfer_pin" => {
                 if let Some(ref item) = self.context_menu_item {
                     let fd = crate::core::types::FileData::from_json(&item.file_data);
-                    let is_pinned = item.tags.iter().any(|tag| {
+                    let is_pinned = item.transfer_badges.iter().any(|tag| {
                         tag.uid == crate::core::transfer_types::TRANSFER_STATUS_PINNED_UID
                     });
                     self.state.update(cx, |s, _cx| {
@@ -2244,9 +2065,7 @@ impl ClipboardListView {
                     self.sync_items_from_state(cx);
                 }
             }
-            "show_tag_picker" => {
-                self.show_context_menu_tag_picker(cx);
-            }
+
             // --- Edit panel migration is tracked separately. ---
             "edit" => {
                 if let Some(ref item) = self.context_menu_item {
@@ -2337,7 +2156,7 @@ impl ClipboardListView {
             "toggle_transfer_pin" => {
                 if let Some(item) = self.hovered_index.and_then(|index| self.items.get(index)) {
                     let file_data = crate::core::types::FileData::from_json(&item.file_data);
-                    let is_pinned = item.tags.iter().any(|tag| {
+                    let is_pinned = item.transfer_badges.iter().any(|tag| {
                         tag.uid == crate::core::transfer_types::TRANSFER_STATUS_PINNED_UID
                     });
                     self.state.update(cx, |state, _cx| {
@@ -2377,9 +2196,7 @@ impl ClipboardListView {
                     self.scroll_to_item_if_visible(id, cx);
                 }
             }
-            "batch_tag" => {
-                self.show_hover_tag_picker(true, cx);
-            }
+
             "edit_note" => {
                 if let Some(index) = self.hovered_index {
                     let (note_id, note_text) = match self.items.get(index) {
@@ -2390,9 +2207,7 @@ impl ClipboardListView {
                     self.start_note_edit(note_id, &note_text, _window, cx);
                 }
             }
-            "show_tag_picker" => {
-                self.show_hover_tag_picker(false, cx);
-            }
+
             "toggle_favorite" => {
                 if let Some(index) = self.hovered_index {
                     if let Some(item) = self.items.get(index) {
@@ -2580,17 +2395,6 @@ impl Render for ClipboardListView {
     #[allow(refining_impl_trait_reachable)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_pointer_hover(window, cx);
-        // 语言切换时刷新 InputState placeholder
-        let current = crate::core::i18n::lang_version();
-        if self.last_lang_version != current {
-            self.last_lang_version = current;
-            self.note_input.update(cx, |state, cx| {
-                state.set_placeholder(I18nKey::ListNotePlaceholder.text(), window, cx);
-            });
-            self.tag_create_input.update(cx, |state, cx| {
-                state.set_placeholder(I18nKey::TagCreatePlaceholder.text(), window, cx);
-            });
-        }
 
         let item_sizes = self.item_sizes.clone();
         let items_count = self.item_sizes.len();
@@ -2722,11 +2526,7 @@ impl Render for ClipboardListView {
                                 }
                                 cx.stop_propagation();
                             }
-                            "t" if !this.has_any_panel_or_editing() => {
-                                // Ctrl+T — show tag picker
-                                this.action_show_tag_picker(cx);
-                                cx.stop_propagation();
-                            }
+
                             _ => {}
                         }
                         return;
@@ -2812,6 +2612,7 @@ impl Render for ClipboardListView {
                 let list_for_scroll_lock = list_entity.clone();
                 move |_ev, _window, cx| {
                     list_for_scroll_lock.update(cx, |this, cx| {
+                        super::clipboard_preview::dismiss(&this.active_preview, cx);
                         if this.inline_locked_item_id().is_some() {
                             cx.stop_propagation();
                         }
@@ -2855,6 +2656,17 @@ impl Render for ClipboardListView {
                             "clippi-clipboard-list",
                             item_sizes,
                             move |this, range, window, cx| {
+                                if !this.page_request_queued && range.end.saturating_add(10) >= this.items.len() {
+                                    let token = this.state.read(cx).history_page_token();
+                                    if let Some(token) = token {
+                                        this.page_request_queued = true;
+                                        let view = cx.entity();
+                                        // Rendering only queues intent; database work runs after this frame.
+                                        cx.defer(move |cx| view.update(cx, |_, cx| {
+                                            cx.emit(ClipboardListEvent::RequestMoreHistory(token));
+                                        }));
+                                    }
+                                }
                                 this.refresh_pointer_hover(window, cx);
                                 let selected_count = this.selected_count;
                                 let can_merge_selection =
@@ -2884,16 +2696,9 @@ impl Render for ClipboardListView {
                                         state.pending_transfer_uploads.clone(),
                                     )
                                 };
-                                let mut row_top = this.item_sizes.iter().take(range.start)
-                                    .fold(px(0.), |height, size| height + size.height)
-                                    + this.scroll_handle.offset().y;
                                 range
                                     .filter_map(|i| {
                                         let item = this.items.get(i)?;
-                                        // Include shadow clearance; use geometry rather than
-                                        // index zero so partially scrolled rows work too.
-                                        let toolbar_below = row_top + px(4.) < px(sx(CARD_TOOLBAR_HEIGHT + 9.));
-                                        row_top += this.item_sizes[i].height;
                                         let item_id = item.id;
                                         let inline_locked = inline_locked_item_id == Some(item_id);
                                         let selected =
@@ -2942,8 +2747,19 @@ impl Render for ClipboardListView {
                                             .map(|p| p + 1)
                                             .unwrap_or(0);
 
+                                        let preview_state = this.state.clone();
+                                        let active_preview = this.active_preview.clone();
+                                        let allow_preview = !this.hover_blocked && editing_note_id != item_id && recording_hotkey_id != item_id;
                                         Some(
                                             div()
+                                                .id(("clipboard-hover-preview", item_id as u64))
+                                                .when(allow_preview, |row| row.tooltip(move |window, cx| {
+                                                    let state = preview_state.read(cx);
+                                                    let item = state.db.get_by_id(item_id).ok().flatten();
+                                                    let privacy = state.settings.privacy_protection_types.clone();
+                                                    let theme = ClippiTheme::from_settings(&state.settings, None);
+                                                    super::clipboard_preview::build(item, privacy, theme, window, cx, active_preview.clone())
+                                                }))
                                                 .w_full()
                                                 .h_full()
                                                 .py(px(4.))
@@ -3079,7 +2895,7 @@ impl Render for ClipboardListView {
                                                     )
                                                     .theme(theme.clone())
                                                     .hovered(is_hovered)
-                                                    .toolbar_below(toolbar_below)
+                                                    .toolbar_below(true)
                                                     .toolbar_bounds(this.toolbar_bounds.clone())
                                                     .show_source_app(show_source_app)
                                                     .detect_links(detect_links)
@@ -3197,10 +3013,19 @@ impl Render for ClipboardListView {
                         window.on_mouse_event(move |_event: &MouseExitEvent, phase, _window, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = exit_view.update(cx, |this, cx| {
+                                    super::clipboard_preview::dismiss(&this.active_preview, cx);
                                     if this.hovered_index.take().is_some() {
                                         this.toolbar_bounds.set(None);
                                         cx.notify();
                                     }
+                                });
+                            }
+                        });
+                        let scroll_view = hover_events_view.clone();
+                        window.on_mouse_event(move |_event: &ScrollWheelEvent, phase, _window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = scroll_view.update(cx, |this, cx| {
+                                    super::clipboard_preview::dismiss(&this.active_preview, cx);
                                 });
                             }
                         });
@@ -3495,7 +3320,7 @@ mod tests {
             source_app_name: String::new(),
             source_app_icon: String::new(),
             size: 0,
-            tags: Vec::new(),
+            transfer_badges: Vec::new(),
             meta_type: String::new(),
             custom_hotkey: String::new(),
             custom_hotkey_format: String::new(),

@@ -53,6 +53,14 @@ pub struct TextField<'a> {
     pinyin: OnceCell<Option<PinyinIndex>>,
 }
 
+/// Whether `text` matches one term using case-insensitive substring or pinyin
+/// matching. The term is trimmed and normalized once for this check.
+#[cfg(test)]
+fn text_matches_term(text: &str, term: &str) -> bool {
+    let term = term.trim().to_lowercase();
+    !term.is_empty() && TextField::new(text).matches(&term)
+}
+
 impl<'a> TextField<'a> {
     pub fn new(text: impl Into<Cow<'a, str>>) -> Self {
         Self {
@@ -80,16 +88,6 @@ impl<'a> TextField<'a> {
             .as_ref()
             .is_some_and(|index| index.matches(term))
     }
-}
-
-/// Whether `text` matches a single keyword term: case-insensitive substring,
-/// full pinyin or pinyin initials.
-pub fn text_matches_term(text: &str, term: &str) -> bool {
-    let term = term.trim().to_lowercase();
-    if term.is_empty() {
-        return false;
-    }
-    TextField::new(text).matches(&term)
 }
 
 /// Whether `text` matches every keyword term (AND semantics).
@@ -555,17 +553,21 @@ mod tests {
     };
 
     #[test]
+    fn text_matches_term_handles_case_and_pinyin() {
+        assert!(text_matches_term("Railway-Order.pdf", " RAIL "));
+        assert!(text_matches_term("工作计划", "gongzuo"));
+        assert!(text_matches_term("工作计划", "gzjh"));
+        assert!(text_matches_term("工作计划", "工作"));
+        assert!(!text_matches_term("工作计划", "zhanshi"));
+        assert!(!text_matches_term("report.pdf", "  "));
+    }
+
+    #[test]
     fn keyword_terms_split_on_whitespace_and_deduplicate() {
         assert_eq!(
             split_keyword_terms("  railway   order railway\tseat  "),
             vec!["railway", "order", "seat"]
         );
-    }
-
-    #[test]
-    fn text_matches_term_is_case_insensitive() {
-        assert!(text_matches_term("Railway-Order.pdf", "RAIL"));
-        assert!(!text_matches_term("report.pdf", "rail"));
     }
 
     #[test]
@@ -579,19 +581,6 @@ mod tests {
             &["工作".to_string(), "xlsx".to_string()]
         ));
         assert!(text_matches_all_terms("report.pdf", &[]));
-    }
-
-    #[test]
-    fn text_matches_term_supports_full_pinyin_and_initials() {
-        assert!(text_matches_term("工作计划", "gongzuo"));
-        assert!(text_matches_term("工作计划", "gzjh"));
-        assert!(text_matches_term("工作计划", "工作"));
-        assert!(!text_matches_term("工作计划", "zhanshi"));
-    }
-
-    #[test]
-    fn text_matches_term_ignores_non_matching_plain_terms() {
-        assert!(!text_matches_term("报告.pdf", "DESKTOP-A"));
     }
 
     /// The allocation-free direct matcher must answer exactly like the
@@ -644,37 +633,6 @@ mod tests {
                         "text={text:?} term={term:?} start={start}"
                     );
                 }
-            }
-        }
-    }
-
-    /// A field prepared for several terms answers each term exactly like the
-    /// single-shot `text_matches_term` it replaced.
-    #[test]
-    fn text_field_matches_each_term_like_the_single_shot_matcher() {
-        let texts = [
-            "工作计划",
-            "工作计划.docx",
-            "Railway ticket order",
-            "报告.pdf",
-            "İstanbul 123",
-            "ＡＢＣ",
-        ];
-        let terms = [
-            "gzjh", "gongzuo", "工作", "rail", "ORDER", "pdf", "i", "123", "zzz",
-        ];
-        for text in texts {
-            let normalized: Vec<String> = super::normalize_terms(&terms);
-            let field = super::TextField::new(text);
-            for (raw, term) in terms.iter().zip(normalized.iter()) {
-                if term.is_empty() {
-                    continue;
-                }
-                assert_eq!(
-                    field.matches(term),
-                    text_matches_term(text, raw),
-                    "text={text:?} term={term:?}"
-                );
             }
         }
     }

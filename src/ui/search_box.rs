@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::prelude::FluentBuilder;
 use gpui::InteractiveElement;
 use gpui::*;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -18,7 +17,6 @@ use crate::core::i18n_keys::I18nKey;
 use crate::state::app::AppState;
 
 use super::clipboard_list::{ClipboardListEvent, ClipboardListView};
-use super::emoji_panel::EmojiPanel;
 use super::theme::ClippiTheme;
 
 /// Debounce for applying search keywords: only the last stable keyword typed
@@ -66,11 +64,9 @@ impl EventEmitter<SearchBoxEvent> for SearchBox {}
 
 pub struct SearchBox {
     input: Entity<InputState>,
-    picker: Option<Entity<EmojiPanel>>,
     state: Entity<AppState>,
     list_view: Entity<ClipboardListView>,
     theme: ClippiTheme,
-    last_lang_version: u64,
     /// Whether the cursor is over the new-entry button, which drives its
     /// expand/collapse transition.
     new_item_hovered: bool,
@@ -142,11 +138,9 @@ impl SearchBox {
 
         Self {
             input,
-            picker: None,
             state,
             list_view,
             theme,
-            last_lang_version: crate::core::i18n::lang_version(),
             new_item_hovered: false,
             _subscriptions,
         }
@@ -157,24 +151,10 @@ impl SearchBox {
         cx.notify();
     }
 
-    /// Reuse the complete search row, including its add button, for the picker.
-    /// The two inputs remain independent so switching modes preserves history search.
-    pub fn set_picker(&mut self, picker: Option<Entity<EmojiPanel>>, cx: &mut Context<Self>) {
-        if self.picker.is_some() != picker.is_some() {
-            self.picker = picker;
-            self.new_item_hovered = false;
-            cx.notify();
-        }
-    }
-
     /// Focus the search input. Called when the window opens and
     /// `auto_focus_search` setting is enabled.
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(picker) = &self.picker {
-            picker.update(cx, |picker, cx| picker.focus(window, cx));
-        } else {
-            self.input.focus_handle(cx).focus(window);
-        }
+        self.input.focus_handle(cx).focus(window);
     }
 
     /// Clear the search input text. Called when the window opens and
@@ -188,21 +168,8 @@ impl SearchBox {
 
 impl Render for SearchBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 语言切换时刷新 InputState.placeholder
-        let current = crate::core::i18n::lang_version();
-        if self.last_lang_version != current {
-            self.last_lang_version = current;
-            self.input.update(cx, |state, cx| {
-                state.set_placeholder(I18nKey::SearchPlaceholderFull.text(), window, cx);
-            });
-        }
-
         let theme = &self.theme;
-        let active_input = self
-            .picker
-            .as_ref()
-            .map(|picker| picker.read(cx).input_entity())
-            .unwrap_or_else(|| self.input.clone());
+        let active_input = self.input.clone();
         let text_2 = theme.text_2;
         let text_3 = theme.text_3;
         let surface = theme.surface;
@@ -246,11 +213,6 @@ impl Render for SearchBox {
             .flex_shrink_0()
             .pt(px(1.))
             .px(px(8.))
-            .when_some(self.picker.clone(), |row, picker| {
-                row.capture_key_down(move |event, window, cx| {
-                    picker.update(cx, |picker, cx| picker.handle_key(event, window, cx));
-                })
-            })
             .child(
                 div()
                     .flex()
@@ -273,13 +235,9 @@ impl Render for SearchBox {
                             .border_color(divider)
                             .overflow_hidden()
                             .on_key_down({
-                                let picker_active = self.picker.is_some();
                                 let list = self.list_view.clone();
                                 let app_state = self.state.clone();
                                 move |ev: &KeyDownEvent, window, cx| {
-                                    if picker_active {
-                                        return;
-                                    }
                                     let key = ev.keystroke.key.as_str();
                                     let ctrl = primary_modifier_pressed(ev.keystroke.modifiers);
                                     let shift = ev.keystroke.modifiers.shift;
@@ -367,13 +325,7 @@ impl Render for SearchBox {
                                             cx.stop_propagation();
                                         }
                                         // Ctrl+T — tag picker
-                                        (true, false, "t") => {
-                                            list.update(cx, |list, cx| {
-                                                list.focus(window);
-                                                list.action_show_tag_picker(cx);
-                                            });
-                                            cx.stop_propagation();
-                                        }
+
                                         // F2 — edit note
                                         (false, false, "f2") => {
                                             list.update(cx, |list, cx| {

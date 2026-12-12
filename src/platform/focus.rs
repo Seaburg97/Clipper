@@ -82,6 +82,10 @@ pub struct FocusWatcher {
     hook: HWINEVENTHOOK,
     #[cfg(target_os = "windows")]
     object_hook: HWINEVENTHOOK,
+    #[cfg(target_os = "windows")]
+    location_hook: HWINEVENTHOOK,
+    #[cfg(target_os = "windows")]
+    pointer: Option<PointerWatcher>,
     #[cfg(target_os = "macos")]
     running: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
@@ -91,10 +95,12 @@ pub struct FocusWatcher {
 impl FocusWatcher {
     #[cfg(target_os = "windows")]
     pub fn stop(&mut self) {
-        // Hooks are registered on the GPUI thread, whose existing message
-        // loop delivers out-of-context callbacks. Remove them on that thread.
+        // WinEvent callbacks belong to the UI thread; the pointer hook owns
+        // its own blocking message pump so rendering cannot delay the cursor.
         unsafe { UnhookWinEvent(self.hook) };
         unsafe { UnhookWinEvent(self.object_hook) };
+        unsafe { UnhookWinEvent(self.location_hook) };
+        self.pointer.take();
     }
 
     #[cfg(target_os = "macos")]
@@ -107,6 +113,44 @@ impl FocusWatcher {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     pub fn stop(&mut self) {}
+}
+
+/// Low-level mouse hooks must never wait for the UI/render thread.
+#[cfg(target_os = "windows")]
+struct PointerWatcher {
+    thread_id: u32,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+#[cfg(target_os = "windows")]
+impl PointerWatcher {
+    fn start() -> Result<Self, String> {
+        let (ready, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().name("clippi-pointer".into()).spawn(move || {
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            let mut message: MSG = unsafe { std::mem::zeroed() };
+            unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE); }
+            let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(pointer_event_proc), std::ptr::null_mut(), 0) };
+            if hook.is_null() { let _ = ready.send(Err("无法安装鼠标事件钩子".to_string())); return; }
+            let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            let _ = ready.send(Ok(id));
+            while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {}
+            unsafe { UnhookWindowsHookEx(hook); }
+        }).map_err(|error| error.to_string())?;
+        match receiver.recv() {
+            Ok(Ok(thread_id)) => Ok(Self { thread_id, worker: Some(worker) }),
+            result => {
+                let _ = worker.join();
+                Err(result.ok().and_then(Result::err).unwrap_or_else(|| "鼠标事件线程已退出".into()))
+            }
+        }
+    }
+}
+#[cfg(target_os = "windows")]
+impl Drop for PointerWatcher {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(self.thread_id, windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT, 0, 0); }
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
 }
 
 /// Register one WinEvent callback for a single event id.
@@ -174,7 +218,24 @@ pub fn start_focus_watcher() -> Result<FocusWatcher, String> {
         return Err("SetWinEventHook (focus) failed".to_string());
     }
 
-    Ok(FocusWatcher { hook, object_hook })
+    let pointer = match PointerWatcher::start() {
+        Ok(pointer) => pointer,
+        Err(error) => {
+            unsafe { UnhookWinEvent(hook); UnhookWinEvent(object_hook); }
+            return Err(error);
+        }
+    };
+    let location_hook = unsafe { register_win_event_hook(
+        windows_sys::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_LOCATIONCHANGE,
+        foreground_geometry_proc) };
+    if location_hook.is_null() {
+        unsafe {
+            UnhookWinEvent(hook); UnhookWinEvent(object_hook);
+            // PointerWatcher unhooks on its own thread when dropped.
+        }
+        return Err("SetWinEventHook (foreground geometry) failed".into());
+    }
+    Ok(FocusWatcher { hook, object_hook, location_hook, pointer: Some(pointer) })
 }
 
 #[cfg(target_os = "macos")]
@@ -618,6 +679,34 @@ unsafe extern "system" fn win_event_proc(
     // Treat an event as a refresh signal, not an authoritative historical HWND:
     // an old browser/tray event must not overwrite the sampled input owner.
     sample_paste_target();
+    crate::platform::station_ball::send_event(crate::platform::station_ball::NativeEvent::ForegroundChanged);
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn foreground_geometry_proc(
+    _: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32,
+) {
+    // Ignore caret/child-control movement and our own popup placement.
+    if object == 0 && child == 0 && hwnd == GetForegroundWindow() {
+        crate::services::poll_loop::wake();
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn pointer_event_proc(code: i32, message: usize, data: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use crate::platform::station_ball::{send_event, NativeEvent};
+    if code >= 0 {
+        match message as u32 {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                let point = (*(data as *const MSLLHOOKSTRUCT)).pt;
+                send_event(NativeEvent::PointerDown(point.x, point.y, message as u32 == WM_LBUTTONDOWN));
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => send_event(NativeEvent::PointerReleased),
+            _ => {}
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, message, data)
 }
 
 /// `EVENT_OBJECT_FOCUS` reports every keyboard-focus change, including the ones
@@ -818,6 +907,14 @@ fn macos_foreground_info() -> Option<ForegroundAppInfo> {
 #[cfg(test)]
 mod tests {
     use super::{is_tray_window_class, select_input_owner};
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pointer_watcher_uses_a_separate_thread_and_stops_without_polling() {
+        let watcher = super::PointerWatcher::start().unwrap();
+        assert_ne!(watcher.thread_id, unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+        drop(watcher);
+    }
 
     #[test]
     fn focused_launcher_wins_even_when_its_root_is_hidden() {

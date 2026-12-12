@@ -2,6 +2,8 @@
 //!
 
 use gpui::*;
+#[cfg(target_os = "windows")]
+use gpui_component::input::Input;
 
 use crate::core;
 use crate::core::frontend::PositionMode;
@@ -13,6 +15,47 @@ use crate::ui::settings::SettingsEvent;
 use super::SettingsPanel;
 
 impl SettingsPanel {
+    #[cfg(target_os = "windows")]
+    fn save_favorites_quicker_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.favorites_quicker_action_input.read(cx).value();
+        let action_id = match input.trim() {
+            "" => core::settings::default_favorites_quicker_action_id(),
+            value => match uuid::Uuid::parse_str(value) {
+                Ok(id) => id.to_string(),
+                Err(_) => {
+                    self.state.update(cx, |state, cx| {
+                        state.show_warning_toast(I18nKey::InvalidFavoritesQuickerActionId.text());
+                        cx.notify();
+                    });
+                    return;
+                }
+            },
+        };
+        let saved = self.state.update(cx, |state, cx| {
+            let mut settings = state.settings.clone();
+            settings.favorites_quicker_action_id = action_id.clone();
+            let saved = match settings.save_result() {
+                Ok(()) => {
+                    state.settings = settings;
+                    state.show_toast(I18nKey::SavedFavoritesQuickerActionId.text());
+                    true
+                }
+                Err(error) => {
+                    log::error!("Failed to save Quicker action ID: {error}");
+                    state.show_warning_toast(I18nKey::EditSaveFailed.text());
+                    false
+                }
+            };
+            cx.notify();
+            saved
+        });
+        if saved {
+            self.favorites_quicker_action_input.update(cx, |input, cx| {
+                input.set_value(&action_id, window, cx);
+            });
+        }
+    }
+
     pub fn render_general_tab(
         &mut self,
         window: &mut Window,
@@ -30,6 +73,7 @@ impl SettingsPanel {
         let auto_hide = app.settings.auto_hide;
         let silent_start = app.settings.silent_start;
         let always_reset = app.settings.always_reset_to_clipboard;
+        let hide_tray_icon = app.settings.hide_tray_icon;
         #[cfg(target_os = "windows")]
         let block_system_behaviors = app.settings.block_system_window_behaviors;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -37,7 +81,7 @@ impl SettingsPanel {
         let theme_str = app.settings.theme.clone();
         let theme_color = app.settings.theme_color.clone();
         let position_mode = app.settings.window_position_mode.clone();
-        let lang = app.settings.language.clone();
+
         let font_size_level = app.settings.font_size_level.clone();
         let font_size_scale = app
             .settings
@@ -202,26 +246,6 @@ impl SettingsPanel {
         container =
             container.child(self.settings_group(I18nKey::GroupStartup.text(), startup_rows));
 
-        let emoji_row = self
-            .render_toggle_row(
-                I18nKey::EmojiEnable,
-                I18nKey::EmojiEnableDesc,
-                I18nKey::EmojiEnableDesc,
-                self.state.read(cx).settings.emoji_panel_enabled,
-                window,
-                cx,
-                |state, _this, _window, cx| {
-                    state.update(cx, |state, cx| {
-                        state.settings.emoji_panel_enabled = !state.settings.emoji_panel_enabled;
-                        state.settings.save();
-                        cx.notify();
-                    });
-                },
-            )
-            .into_any_element();
-        container = container
-            .child(self.settings_group(I18nKey::EmojiFeatureGroup.text(), vec![emoji_row]));
-
         // --- Window behaviour ---
         let mut window_rows: Vec<AnyElement> = vec![
             {
@@ -247,7 +271,7 @@ impl SettingsPanel {
             self.render_toggle_row(
                 I18nKey::SettingAlwaysResetToClipboard,
                 I18nKey::DescAlwaysResetToClipboard,
-                I18nKey::DescAlwaysResetToClipboard,
+                I18nKey::DescAlwaysResetToClipboardOff,
                 always_reset,
                 window,
                 cx,
@@ -261,6 +285,27 @@ impl SettingsPanel {
             )
             .into_any_element(),
         ];
+        window_rows.push({
+            let wm = wm.clone();
+            self.render_toggle_row(
+                I18nKey::SettingHideTray,
+                I18nKey::DescHideTray,
+                I18nKey::DescHideTray,
+                hide_tray_icon,
+                window,
+                cx,
+                move |state, _, _, cx| {
+                    let hide = state.update(cx, |state, cx| {
+                        state.settings.hide_tray_icon = !state.settings.hide_tray_icon;
+                        state.settings.save();
+                        cx.notify();
+                        state.settings.hide_tray_icon
+                    });
+                    wm.update(cx, |wm, _| wm.set_hide_tray_icon(hide));
+                },
+            )
+            .into_any_element()
+        });
         #[cfg(target_os = "windows")]
         window_rows.push(
             {
@@ -333,7 +378,60 @@ impl SettingsPanel {
             }
             .into_any_element(),
         );
-        let mut quick_rows: Vec<AnyElement> = vec![{
+        let ball_enabled = self.state.read(cx).settings.file_station_ball;
+        window_rows.push(
+            self.render_toggle_row(
+                I18nKey::FileStationBall,
+                I18nKey::FileStationBallDesc,
+                I18nKey::FileStationBallDesc,
+                ball_enabled,
+                window,
+                cx,
+                |state, _, _, cx| {
+                    state.update(cx, |state, cx| {
+                        state.settings.file_station_ball = !state.settings.file_station_ball;
+                        state.settings.save();
+                        cx.notify();
+                    });
+                },
+            )
+            .into_any_element(),
+        );
+        {
+            let state = self.state.clone();
+            let this = this.clone();
+            let sizes = [56.0_f32, 64.0, 76.0, 88.0, 100.0];
+            let labels = ["56", "64", "76", "88", "100"];
+            let detents = labels
+                .iter()
+                .map(|label| SliderDetent::major(*label))
+                .collect();
+            let current = self.state.read(cx).settings.file_station_ball_size;
+            let active = sizes
+                .iter()
+                .position(|size| (*size - current).abs() < 0.5)
+                .unwrap_or(2);
+            window_rows.push(
+                self.setting_row_with_slider(
+                    "悬浮球大小",
+                    "固定像素大小，不随显示器缩放变化",
+                    detents,
+                    active,
+                    "file-station-ball-size",
+                    move |index, _window, _cx| {
+                        let size = sizes[index.min(sizes.len() - 1)];
+                        state.update(_cx, |state, _cx| {
+                            state.settings.file_station_ball_size = size;
+                            state.settings.save();
+                        });
+                        this.update(_cx, |_panel, cx| cx.notify());
+                    },
+                    move |_window, _cx| {},
+                )
+                .into_any_element(),
+            );
+        }
+        let quick_rows: Vec<AnyElement> = vec![{
             let wm = wm.clone();
             let quick_enabled = self.state.read(cx).settings.quick_hotkey_enabled;
             self.render_toggle_row(
@@ -348,7 +446,7 @@ impl SettingsPanel {
                     state.update(_cx, |s, _cx| {
                         s.settings.quick_hotkey_enabled = new_val;
                         if new_val && s.settings.quick_hotkey == s.settings.hotkey {
-                            s.settings.quick_hotkey = "Alt+V".to_string();
+                            s.settings.quick_hotkey = "Alt+Shift+F11".to_string();
                         }
                         s.settings.save();
                     });
@@ -364,32 +462,48 @@ impl SettingsPanel {
         }
         .into_any_element()];
 
-        // 仅在快速窗口开启后出现的一行：快速窗口是独立维护筛选，还是跟随主窗口。
-        // 类型栏配置、置顶标签等设置项两个窗口始终共用，与本行无关。
-        if self.state.read(cx).settings.quick_hotkey_enabled {
-            let sync_filters = self.state.read(cx).settings.quick_window_sync_filters;
-            quick_rows.push(
-                self.render_toggle_row(
-                    I18nKey::SettingQuickSyncFilters,
-                    I18nKey::DescQuickSyncFiltersOn,
-                    I18nKey::DescQuickSyncFiltersOff,
-                    sync_filters,
-                    window,
-                    cx,
-                    move |state, _this, _window, _cx| {
-                        state.update(_cx, |s, _cx| {
-                            let sync = !s.settings.quick_window_sync_filters;
-                            s.set_quick_window_sync_filters(sync);
-                        });
-                    },
-                )
-                .into_any_element(),
-            );
-        }
-
         container = container.child(self.settings_group(I18nKey::GroupWindow.text(), window_rows));
 
         // --- Quick paste window ---
+        #[cfg(target_os = "windows")]
+        let quick_rows = {
+            let mut rows = quick_rows;
+            rows.push(
+                self.row_shell()
+                    .child(self.row_text(
+                        I18nKey::SettingFavoritesQuickerActionId.text(),
+                        I18nKey::DescFavoritesQuickerActionId.text(),
+                    ))
+                    .child(
+                        div()
+                            .w(px(250.))
+                            .child(Input::new(&self.favorites_quicker_action_input).w_full())
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "enter" {
+                                    cx.stop_propagation();
+                                    this.save_favorites_quicker_action(window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("save-favorites-quicker-action")
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .border(px(1.))
+                            .border_color(self.theme.divider)
+                            .text_color(self.theme.text_1)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_favorites_quicker_action(window, cx);
+                            }))
+                            .child(I18nKey::EditSave.text()),
+                    )
+                    .into_any_element(),
+            );
+            rows
+        };
         container =
             container.child(self.settings_group(I18nKey::GroupQuickWindow.text(), quick_rows));
 
@@ -527,45 +641,6 @@ impl SettingsPanel {
         ];
         container =
             container.child(self.settings_group(I18nKey::GroupAppearance.text(), appearance_rows));
-
-        // --- Language ---
-        let language_rows: Vec<AnyElement> = vec![{
-            let state = state.clone();
-            let this = this.clone();
-            let wm = wm.clone();
-            self.setting_row_with_options(
-                I18nKey::SettingLanguage.text(),
-                I18nKey::DescLanguage.text(),
-                &[
-                    ("system", I18nKey::LangSystem.text()),
-                    ("zh_CN", I18nKey::LangZh.text()),
-                    ("en", I18nKey::LangEn.text()),
-                ],
-                if lang.is_empty() { "system" } else { &lang },
-                move |key, _window, _cx| {
-                    let new_lang = if key == "system" {
-                        String::new()
-                    } else {
-                        key.to_string()
-                    };
-                    let effective = if new_lang.is_empty() {
-                        core::settings::detect_system_language()
-                    } else {
-                        new_lang.clone()
-                    };
-                    crate::ui::i18n::set_language(&effective);
-                    state.update(_cx, |s, _cx| {
-                        s.settings.language = new_lang;
-                        s.settings.save();
-                    });
-                    wm.update(_cx, |wm, _cx| wm.update_tray_language());
-                    this.update(_cx, |_, cx| cx.notify());
-                },
-            )
-        }
-        .into_any_element()];
-        container =
-            container.child(self.settings_group(I18nKey::GroupLanguage.text(), language_rows));
 
         // --- Window position ---
         let position_rows: Vec<AnyElement> = vec![{

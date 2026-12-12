@@ -15,15 +15,14 @@ pub const TRANSFER_STATUS_LOCAL_UID: &str = "clippi:transfer:local";
 pub const TRANSFER_STATUS_CLOUD_UID: &str = "clippi:transfer:cloud";
 pub const TRANSFER_STATUS_DOWNLOADING_UID: &str = "clippi:transfer:downloading";
 
-/// Virtual tag UID marking a transfer entry as pinned by the user.
+/// Internal marker marking a transfer entry as pinned by the user.
 pub const TRANSFER_STATUS_PINNED_UID: &str = "clippi:transfer:pinned";
-/// Virtual tag UID carrying the effective expiration timestamp of a transfer
-/// entry (`TagInfo.updated_at`), used by the card's remaining-time pill.
+/// Internal marker carrying the effective expiration timestamp of a transfer
+/// entry (`TransferBadge.updated_at`), used by the card's remaining-time pill.
 pub const TRANSFER_STATUS_RETENTION_UID: &str = "clippi:transfer:retention";
 
 /// Shared transfer-station blue used for pinned state, cloud/downloading
-/// status tags and the pin toolbar accent.
-pub const TRANSFER_BLUE: &str = "#3B82F6";
+/// status markers and the pin toolbar accent.
 
 /// A manifest together with the backend revision used for optimistic locking.
 #[derive(Debug, Clone)]

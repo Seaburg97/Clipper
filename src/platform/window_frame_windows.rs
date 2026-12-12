@@ -12,7 +12,6 @@ use windows_sys::Win32::{
 };
 
 const SUBCLASS: usize = 0x434C_4652;
-
 pub fn install(main: isize) {
     let hwnd = main as HWND;
     // SAFETY: `hwnd` is the live main window handle for the process lifetime.
@@ -141,6 +140,18 @@ unsafe extern "system" fn frame_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if message == WM_DPICHANGED && lparam != 0 {
+        let suggested = unsafe { &mut *(lparam as *mut RECT) };
+        let mut current: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(hwnd, &mut current) } != 0 {
+            suggested.right = suggested
+                .left
+                .saturating_add(current.right.saturating_sub(current.left));
+            suggested.bottom = suggested
+                .top
+                .saturating_add(current.bottom.saturating_sub(current.top));
+        }
+    }
     let zoomed_or_minimized = unsafe { IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 };
     if !zoomed_or_minimized {
         // `rgrc[0]` already holds the window rectangle, so returning 0 makes the

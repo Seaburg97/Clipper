@@ -12,61 +12,61 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Trim the process working set so the OS reclaims idle pages.
-/// This is a hint — it resets WS limits and lets Windows evict pages
-/// that are no longer actively used. Safe to call at any time.
-///
-/// Closing the panel calls this (through [`crate::ui::window_manager`]), which
-/// is what brings the process back down to a few MB in Task Manager. The
-/// silent-start release deliberately does *not* call it: trimming right after
-/// launch evicts pages the first summon immediately needs again.
+/// Reclaim idle resident pages after hidden panel resources have been released.
 #[cfg(target_os = "windows")]
 pub fn trim_process_working_set() {
-    // SAFETY: `SetProcessWorkingSetSizeEx` with `SIZE_T(-1, -1)` and no-flags
-    // provides a trim hint to the OS on the current process. It can be called
-    // from any thread and never fails in a way that corrupts state.
     unsafe {
-        use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(), usize::MAX, usize::MAX, 0);
     }
 }
-
 #[cfg(target_os = "macos")]
 pub fn trim_process_working_set() {
     use std::ffi::c_void;
-
-    extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
-    }
-
-    // SAFETY: These macOS malloc APIs only provide a best-effort pressure
-    // relief hint. A null zone asks malloc to examine all zones.
-    unsafe {
-        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-    }
+    extern "C" { fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize; }
+    unsafe { let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0); }
 }
-
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub fn trim_process_working_set() {
-    // --- no-op on unsupported platforms ---
+pub fn trim_process_working_set() {}
+
+static WORKING_SET_TRIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Log resident and private memory at explicit diagnostic checkpoints.
+#[cfg(target_os = "windows")]
+pub fn log_process_memory(stage: &str) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+            counters.cb,
+        )
+    };
+    if ok != 0 {
+        log::info!(
+            "memory stage={stage} working_set_kb={} peak_working_set_kb={} private_kb={} peak_private_kb={}",
+            counters.WorkingSetSize / 1024,
+            counters.PeakWorkingSetSize / 1024,
+            counters.PrivateUsage / 1024,
+            counters.PeakPagefileUsage / 1024,
+        );
+    }
 }
 
-/// Set when a background WAL checkpoint finished and the process should trim
-/// its working set once that thread is gone.
-///
-/// The trim must not run inside the checkpoint thread: that thread's stack and
-/// its SQLite buffers are still mapped at that moment, so the working set only
-/// settles a few MB higher than it should. The UI poll loop picks the request
-/// up on its next tick (≤200 ms), after the thread has exited.
-static WORKING_SET_TRIM_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(target_os = "windows"))]
+pub fn log_process_memory(_stage: &str) {}
 
+/// Event-driven handoff: trim on the UI thread after background cleanup exits.
 pub fn request_working_set_trim() {
     WORKING_SET_TRIM_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    crate::services::poll_loop::wake();
 }
-
-/// Take the pending trim request, if any.
 pub fn take_working_set_trim_request() -> bool {
     WORKING_SET_TRIM_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }

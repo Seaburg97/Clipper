@@ -7,10 +7,12 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
+use super::components::reorder::{self, ReorderDrag, ReorderKey};
 use super::rich_preview;
 use super::search_highlight;
 use crate::core::color::detect_color;
 use crate::core::secret::sensitive_preview_to_text_with_types;
+use crate::core::settings::{FavoritesSort, FAVORITES_MIN_HEIGHT, FAVORITES_MIN_WIDTH};
 use crate::core::types::{
     format_relative_time, path_is_native, url_domain, url_path, url_site_name, ClipboardItem,
     ContentType, DisplayKind, FileData, RichData,
@@ -18,28 +20,17 @@ use crate::core::types::{
 use crate::services::favicon::favicon_cache_path;
 use crate::state::app::AppState;
 use crate::ui::clipboard_card::image_preview_path;
-use crate::ui::filter_bar::{
-    filter_type_display, source_app_chip_width, source_app_filter_bar, visible_filter_types,
-};
 use crate::ui::theme::ClippiTheme;
-use gpui_component::tooltip::Tooltip;
-use gpui_transitions::WindowUseTransition;
 
 const VISIBLE_ROWS: usize = 5;
 const ROW_HEIGHT: f32 = 44.0;
-/// Pixel distance per advanced-menu step for precise touchpad scrolling.
-const ADVANCED_SCROLL_STEP: f32 = 56.0;
 pub const QUICK_WINDOW_WIDTH: f32 = 430.0;
 // Dynamic height is computed by calc_quick_window_height().
 
 const TYPE_BAR_HEIGHT: f32 = 30.0;
-const TAG_ROW_HEIGHT: f32 = 26.0;
-const SOURCE_ROW_HEIGHT: f32 = 26.0;
-const TAG_INDICATOR_ANIM_DURATION: Duration = Duration::from_millis(180);
+const FAVORITES_TITLE_HEIGHT: f32 = 24.0;
 /// Width of the favorites filter button (icon is ~14px, 3px padding each side).
-const FAV_BUTTON_SIZE: f32 = 20.0;
 /// Gap between the type filter area and the favorites button.
-const FAV_BUTTON_GAP: f32 = 6.0;
 
 pub const QUICK_WINDOW_CORNER_RADIUS: f32 = 8.0;
 const HORIZONTAL_PADDING: f32 = 10.0;
@@ -62,63 +53,6 @@ const QUICK_HIGHLIGHT_CHARS: usize = 64;
 const QUICK_HIGHLIGHT_LEADING_CHARS: usize = 12;
 /// 副标题（完整路径 / 网址）与主列表一致，命中点前只留 3 个字。
 const QUICK_HIGHLIGHT_SUBTITLE_LEADING_CHARS: usize = 3;
-const TOOLTIP_ITEM_HEIGHT: f32 = 28.0;
-const TOOLTIP_PADDING: f32 = 6.0;
-const TOOLTIP_SEPARATOR_HEIGHT: f32 = 5.0;
-
-fn advanced_modifier_pressed(modifiers: Modifiers) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        modifiers.control || modifiers.secondary()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        modifiers.control
-    }
-}
-
-fn advanced_modifier_label() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "\u{2318}"
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        "Ctrl"
-    }
-}
-
-/// Treat discrete mouse-wheel notches as one step and accumulate precise
-/// touchpad movement. At most one step is emitted per event so coalesced or
-/// inertial events cannot skip through the whole menu at once.
-fn advanced_scroll_step(accumulator: &mut f32, delta: ScrollDelta) -> i32 {
-    let (x, y) = match delta {
-        ScrollDelta::Pixels(point) => (f32::from(point.x), f32::from(point.y)),
-        // Windows reports high-resolution touchpad movement in fractional lines.
-        ScrollDelta::Lines(point) => (
-            point.x * ADVANCED_SCROLL_STEP,
-            point.y * ADVANCED_SCROLL_STEP,
-        ),
-    };
-    let amount = if x.abs() > y.abs() { x } else { y };
-    if !amount.is_finite() || amount == 0.0 {
-        return 0;
-    }
-    if *accumulator != 0.0 && amount.signum() != accumulator.signum() {
-        *accumulator = 0.0;
-    }
-    *accumulator += amount;
-    if accumulator.abs() < ADVANCED_SCROLL_STEP {
-        return 0;
-    }
-    let direction = if *accumulator < 0.0 { 1 } else { -1 };
-    *accumulator %= ADVANCED_SCROLL_STEP;
-    direction
-}
-
-fn quick_tag_indicator_ease(delta: f32) -> f32 {
-    1.0 - (1.0 - delta).powi(3)
-}
 
 /// 按快速窗口规则判定单个条目是否可用。
 ///
@@ -193,23 +127,30 @@ where
 /// - 选中下标越界时收缩到最后一个有效条目；
 /// - 视口起点越界时收缩到最后一个有效页面起点；
 /// - 最后调整视口起点，保证选中项处于 `[first_visible, first_visible + VISIBLE_ROWS)`。
-fn normalize_quick_selection(
+fn normalize_quick_selection_for_rows(
     selected_index: usize,
     first_visible: usize,
     available_count: usize,
+    rows: usize,
 ) -> (usize, usize) {
+    let rows = rows.max(1);
     if available_count == 0 {
         return (0, 0);
     }
     let selected = selected_index.min(available_count - 1);
-    let last_page_start = ((available_count - 1) / VISIBLE_ROWS) * VISIBLE_ROWS;
+    let last_page_start = ((available_count - 1) / rows) * rows;
     let mut first = first_visible.min(last_page_start);
     if selected < first {
         first = selected;
-    } else if selected >= first + VISIBLE_ROWS {
-        first = selected + 1 - VISIBLE_ROWS;
+    } else if selected >= first + rows {
+        first = selected + 1 - rows;
     }
     (selected, first)
+}
+
+#[cfg(test)]
+fn normalize_quick_selection(selected: usize, first: usize, count: usize) -> (usize, usize) {
+    normalize_quick_selection_for_rows(selected, first, count, VISIBLE_ROWS)
 }
 
 /// 从画面快照中解析选中条目 ID。快照元素为 `(源下标, 稳定 ID)`，交互一律用 ID：
@@ -258,7 +199,6 @@ fn compute_advanced_actions(item: &ClipboardItem, image_alt_mode: &str) -> (Vec<
     let (mut modes, default_index, _) = compute_alt_modes(item, image_alt_mode)
         .unwrap_or_else(|| (vec!["default".to_string()], 0, "default".to_string()));
     modes.push("favorite".to_string());
-    modes.push("delete".to_string());
     (modes, default_index)
 }
 
@@ -282,57 +222,33 @@ fn remembered_image_paste_mode(mode: &str) -> Option<&str> {
     }
 }
 
-/// A second activation of the same item's delete action confirms it.
-fn confirm_quick_delete(pending: &mut Option<i64>, id: i64, confirmation_enabled: bool) -> bool {
-    if !confirmation_enabled {
-        *pending = None;
-        return true;
-    }
-    if *pending == Some(id) {
-        *pending = None;
-        true
-    } else {
-        *pending = Some(id);
-        false
-    }
-}
-
 /// Calculate the quick window height based on visible bars.
 /// Used by window_manager for positioning and main.rs for initial window size.
-fn quick_bars_height(has_tag_row: bool, has_type_bar: bool, has_source_bar: bool) -> f32 {
-    TYPE_BAR_HEIGHT
-        + if has_type_bar { 1.0 } else { 0.0 }
-        + if has_source_bar {
-            SOURCE_ROW_HEIGHT + 1.0
-        } else {
-            0.0
-        }
-        + if has_tag_row {
-            TAG_ROW_HEIGHT + 1.0
-        } else {
-            0.0
-        }
+fn quick_bars_height() -> f32 {
+    FAVORITES_TITLE_HEIGHT + TYPE_BAR_HEIGHT + 1.
+}
+pub fn calc_quick_window_height() -> f32 {
+    VISIBLE_ROWS as f32 * ROW_HEIGHT + LIST_INSET * 2. + quick_bars_height() + HINT_BAR_HEIGHT
 }
 
-pub fn calc_quick_window_height(
-    has_tag_row: bool,
-    has_type_bar: bool,
-    has_source_bar: bool,
-) -> f32 {
-    let mut h = VISIBLE_ROWS as f32 * ROW_HEIGHT + LIST_INSET * 2.0;
-    h += quick_bars_height(has_tag_row, has_type_bar, has_source_bar);
-    h + HINT_BAR_HEIGHT // always: bottom hint bar
-}
-
-pub fn quick_window_height(state: &AppState) -> f32 {
-    let has_tag_row = state.tags.iter().any(|tag| {
-        state.settings.pinned_tag_ids.contains(&tag.id)
-            || state.quick_filters().tag_ids.contains(&tag.id)
-    });
-    calc_quick_window_height(
-        has_tag_row,
-        !state.settings.type_filter_config.is_empty(),
-        state.settings.show_source_app_filter(),
+pub fn quick_window_size(state: &AppState) -> (f32, f32) {
+    let cursor = crate::platform::monitor::get_cursor_pos().unwrap_or((0, 0));
+    let area = crate::platform::monitor::get_work_area_logical_size(cursor.0, cursor.1);
+    (
+        crate::core::frontend::resolve_saved_dimension(
+            state.settings.favorites_width,
+            QUICK_WINDOW_WIDTH,
+            area.map(|size| size.0),
+            FAVORITES_MIN_WIDTH,
+            f32::MAX,
+        ),
+        crate::core::frontend::resolve_saved_dimension(
+            state.settings.favorites_height,
+            calc_quick_window_height(),
+            area.map(|size| size.1),
+            FAVORITES_MIN_HEIGHT,
+            f32::MAX,
+        ),
     )
 }
 
@@ -356,14 +272,31 @@ type RowData = (
 
 pub enum QuickPasteEvent {
     Paste(i64),
+    Editor(super::favorites_dialog::Mode),
+    #[cfg(target_os = "windows")]
+    CaptureUrl,
+    Open(i64),
     PastePlain(i64),       // Shift+click → force plain text
-    PasteAlt(i64, String), // advanced modifier click / tooltip click → advanced mode
+    PasteAlt(i64, String), // context-menu action
+    AddToStation(i64),
 }
 
 pub struct QuickPasteView {
     state: Entity<AppState>,
+    pub dialog_open: bool,
+    context: Option<(FavoriteContext, Point<Pixels>)>,
+    active_type: Option<String>,
+    importing: bool,
+    status: String,
+    _import_job: Option<Task<()>>,
+    _drop_task: Task<()>,
+    pending_drops: std::collections::VecDeque<crate::platform::station_drop::Payload>,
+    drop_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "windows")]
+    _drop_registration: Option<crate::platform::station_drop::Registration>,
     selected_index: usize,
     first_visible: usize,
+    visible_rows: usize,
     /// Hover tracking — when set, drives selection in single-item mode.
     hovered_index: Option<usize>,
     /// 搜索框文本。快速窗口是 `WS_EX_NOACTIVATE` 窗口，永远不会获得焦点，
@@ -385,28 +318,16 @@ pub struct QuickPasteView {
     /// 源下标会指向其他条目，而 ID 始终指向同一条目。每帧渲染与搜索词/过滤
     /// 条件变化时重建，不长期缓存。
     display_indices: Vec<(usize, i64)>,
-    /// 最近一次计算高级粘贴模式时对应的条目 ID。
-    /// render 归一化改变选中身份后据此决定是否刷新浮层模式。
-    alt_mode_item_id: Option<i64>,
-    advanced_favorite: bool,
-    pending_delete: Option<i64>,
-    mutation_blocked: bool,
+
     /// Per-view image cache so thumbnails/favicons/file icons are released
     /// when the popup hides instead of living forever in the global asset cache.
     image_cache: Entity<RetainAllImageCache>,
     _appearance_subscription: Subscription,
+    _font_subscription: Subscription,
     // Modifier key state (updated by WindowManager poll)
     pub(crate) shift_held: bool,
-    pub(crate) ctrl_held: bool,
-    /// Which advanced paste mode is currently selected for the current item type.
-    current_alt_index: usize,
-    pub(crate) current_alt_mode: String,
-    pub(crate) available_alt_modes: Vec<String>,
     /// Accumulated scroll delta for page-flip threshold (prevents touchpad over-scroll).
     scroll_accumulator: f32,
-    advanced_scroll_accumulator: f32,
-    source_scroll: ScrollHandle,
-    source_scroll_left: std::cell::Cell<bool>,
 }
 
 impl EventEmitter<QuickPasteEvent> for QuickPasteView {}
@@ -415,11 +336,48 @@ impl QuickPasteView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let appearance_subscription =
             cx.observe_window_appearance(window, |_this, _window, cx| cx.notify());
-        let image_alt_mode = state.read(cx).settings.image_alt_mode.clone();
+        let font_subscription = cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify());
+        let (sender, receiver) = async_channel::unbounded();
+        let drop_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(target_os = "windows")]
+        let registration = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            match HasWindowHandle::window_handle(window)
+                .ok()
+                .map(|handle| handle.as_raw())
+            {
+                Some(RawWindowHandle::Win32(handle)) => crate::platform::station_drop::install(
+                    handle.hwnd.get(),
+                    sender,
+                    drop_enabled.clone(),
+                )
+                .ok(),
+                _ => None,
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        drop(sender);
+        let drop_task = cx.spawn(async move |weak, cx| {
+            while let Ok(payload) = receiver.recv().await {
+                if weak.update(cx, |this: &mut QuickPasteView, cx| this.import_payload(payload, cx)).is_err() { break; }
+            }
+        });
         Self {
             state,
+            dialog_open: false,
+            context: None,
+            active_type: None,
+            importing: false,
+            status: String::new(),
+            _import_job: None,
+            _drop_task: drop_task,
+            pending_drops: std::collections::VecDeque::new(),
+            drop_enabled,
+            #[cfg(target_os = "windows")]
+            _drop_registration: registration,
             selected_index: 0,
             first_visible: 0,
+            visible_rows: VISIBLE_ROWS,
             hovered_index: None,
             query: String::new(),
             query_focused: false,
@@ -427,21 +385,12 @@ impl QuickPasteView {
             cursor_blink_generation: 0,
             _cursor_blink_task: None,
             display_indices: Vec::new(),
-            alt_mode_item_id: None,
-            advanced_favorite: false,
-            pending_delete: None,
-            mutation_blocked: false,
+
             image_cache: RetainAllImageCache::new(cx),
             _appearance_subscription: appearance_subscription,
+            _font_subscription: font_subscription,
             shift_held: false,
-            ctrl_held: false,
-            current_alt_index: 0,
-            current_alt_mode: image_alt_mode,
-            available_alt_modes: Vec::new(),
             scroll_accumulator: 0.0,
-            advanced_scroll_accumulator: 0.0,
-            source_scroll: ScrollHandle::new(),
-            source_scroll_left: std::cell::Cell::new(false),
         }
     }
 
@@ -449,14 +398,16 @@ impl QuickPasteView {
     /// 快照为空时清理 hover/高级模式并重绘，让画面立即进入空状态。
     fn normalize_with_display_snapshot(&mut self, cx: &mut Context<Self>) -> usize {
         let len = self.display_indices.len();
-        let (selected, first) =
-            normalize_quick_selection(self.selected_index, self.first_visible, len);
+        let (selected, first) = normalize_quick_selection_for_rows(
+            self.selected_index,
+            self.first_visible,
+            len,
+            self.visible_rows,
+        );
         self.selected_index = selected;
         self.first_visible = first;
         if len == 0 {
             self.hovered_index = None;
-            self.available_alt_modes.clear();
-            self.current_alt_index = 0;
             cx.notify();
         }
         len
@@ -478,8 +429,16 @@ impl QuickPasteView {
         // 渲染与快照取自同一个列表（`quick_items()`：共用筛选时是主列表，独立时是
         // 快速窗口自身的一页），源下标因此始终指向本条快照对应的条目。
         let items = state.quick_items();
-        collect_quick_item_indices(items, std::path::Path::exists)
+        collect_quick_item_indices(items, |path| {
+            !matches!(crate::services::file_status::cached_path_status(&path.to_string_lossy()),
+                Some(crate::core::types::PathStatus::DefinitelyMissing))
+        })
             .into_iter()
+            .filter(|&source_index| {
+                self.active_type
+                    .as_deref()
+                    .is_none_or(|key| crate::core::filters::matches_type(&items[source_index], key))
+            })
             .map(|source_index| (source_index, items[source_index].id))
             .collect()
     }
@@ -522,6 +481,7 @@ impl QuickPasteView {
     /// 已经聚焦时只把相位拉回「可见」并按真实文本光标的行为重置节奏，
     /// 不重建任务，避免连续输入时每敲一个字就重启一次闪烁循环。
     fn focus_query(&mut self, cx: &mut Context<Self>) {
+        crate::platform::keyboard_hook::set_enabled(true);
         if !self.query_focused {
             self.query_focused = true;
             self.start_cursor_blink(cx);
@@ -619,11 +579,10 @@ impl QuickPasteView {
 
     /// 每次呼出快速窗口时复位：清空搜索框、收起光标、回到列表顶部。
     pub fn reset_for_show(&mut self, cx: &mut Context<Self>) {
-        if self.state.read(cx).settings.reset_source_filter_on_show {
-            self.source_scroll.set_offset(Point::default());
-            self.source_scroll_left.set(false);
-        }
+        self.drop_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
         self.query.clear();
+        self.context = None;
+        self.status.clear();
         crate::platform::keyboard_hook::set_query_empty(true);
         self.blur_query(cx);
         self.reset_scroll(cx);
@@ -645,9 +604,6 @@ impl QuickPasteView {
         }
         self.selected_index = (self.selected_index + 1).min(len - 1);
         self.ensure_selected_visible();
-        if self.ctrl_held {
-            self.update_alt_modes_for_selection(cx);
-        }
         cx.notify();
     }
 
@@ -666,14 +622,14 @@ impl QuickPasteView {
         if len == 0 {
             return;
         }
-        let current_page = self.selected_index / VISIBLE_ROWS;
-        let offset = self.selected_index % VISIBLE_ROWS;
-        let last_page = (len - 1) / VISIBLE_ROWS;
+        let current_page = self.selected_index / self.visible_rows;
+        let offset = self.selected_index % self.visible_rows;
+        let last_page = (len - 1) / self.visible_rows;
         if current_page >= last_page {
             return;
         }
         let next_page = current_page + 1;
-        self.first_visible = next_page * VISIBLE_ROWS;
+        self.first_visible = next_page * self.visible_rows;
         self.selected_index = (self.first_visible + offset).min(len - 1);
         cx.notify();
     }
@@ -683,13 +639,13 @@ impl QuickPasteView {
         if len == 0 {
             return;
         }
-        let current_page = self.selected_index / VISIBLE_ROWS;
+        let current_page = self.selected_index / self.visible_rows;
         if current_page == 0 {
             return;
         }
-        let offset = self.selected_index % VISIBLE_ROWS;
+        let offset = self.selected_index % self.visible_rows;
         let previous_page = current_page - 1;
-        self.first_visible = previous_page * VISIBLE_ROWS;
+        self.first_visible = previous_page * self.visible_rows;
         self.selected_index = (self.first_visible + offset).min(len - 1);
         cx.notify();
     }
@@ -699,7 +655,7 @@ impl QuickPasteView {
         if len == 0 {
             return None;
         }
-        if slot >= VISIBLE_ROWS {
+        if slot >= self.visible_rows {
             return None;
         }
         let index = self.first_visible + slot;
@@ -723,9 +679,6 @@ impl QuickPasteView {
         }
         self.selected_index = index;
         self.ensure_selected_visible();
-        if self.ctrl_held {
-            self.update_alt_modes_for_selection(cx);
-        }
         cx.notify();
     }
 
@@ -747,8 +700,8 @@ impl QuickPasteView {
         if self.selected_index < self.first_visible {
             self.first_visible = self.selected_index;
         }
-        if self.selected_index >= self.first_visible + VISIBLE_ROWS {
-            self.first_visible = self.selected_index + 1 - VISIBLE_ROWS;
+        if self.selected_index >= self.first_visible + self.visible_rows {
+            self.first_visible = self.selected_index + 1 - self.visible_rows;
         }
     }
 
@@ -757,9 +710,7 @@ impl QuickPasteView {
         self.hovered_index = None;
         self.selected_index = 0;
         self.first_visible = 0;
-        self.alt_mode_item_id = None;
-        self.pending_delete = None;
-        self.advanced_scroll_accumulator = 0.0;
+
         // 立即按当前搜索词和最新列表重建快照。上一会话的快照源下标已失效
         // （窗口打开时 `state.items` 会先重载），而推迟到下一帧重建会让
         // 「刚打开就回车」「刚改完过滤条件就回车」读到空快照而丢失按键。
@@ -770,6 +721,7 @@ impl QuickPasteView {
     /// Replace the image cache so decoded thumbnails/favicons/file icons are
     /// released. Called when the popup hides or the app goes to background.
     pub(crate) fn release_images_for_hide(&mut self, cx: &mut Context<Self>) {
+        self.drop_enabled.store(false, std::sync::atomic::Ordering::Relaxed);
         self.image_cache = RetainAllImageCache::new(cx);
         cx.notify();
     }
@@ -790,7 +742,7 @@ impl QuickPasteView {
         available_indices
             .iter()
             .skip(self.first_visible)
-            .take(VISIBLE_ROWS)
+            .take(self.visible_rows)
             .enumerate()
             .filter_map(|(slot, &(source_index, _))| {
                 items.get(source_index).map(|item| (slot, item))
@@ -878,239 +830,21 @@ impl QuickPasteView {
             .collect()
     }
 
-    // ── Modifier key & advanced paste ──
-
-    /// Update modifier key state from external poll.
-    pub fn set_modifiers(&mut self, shift: bool, ctrl: bool, cx: &mut Context<Self>) {
-        let changed = self.shift_held != shift || self.ctrl_held != ctrl;
-        if self.ctrl_held != ctrl {
-            self.advanced_scroll_accumulator = 0.0;
-        }
-        self.shift_held = shift;
-        self.ctrl_held = ctrl;
-        if changed {
-            if ctrl {
-                self.update_alt_modes_for_selection(cx);
-            } else {
-                // Remember a paste choice only when the menu closes on one;
-                // passing over paste modes to reach another action does not count.
-                let mode = self.current_alt_mode.clone();
-                self.remember_image_paste_mode(&mode, cx);
-                self.pending_delete = None;
-                self.mutation_blocked = false;
-                self.alt_mode_item_id = None;
-                self.available_alt_modes.clear();
-                self.current_alt_mode.clear();
-                self.current_alt_index = 0;
-            }
+    pub fn set_modifiers(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if self.shift_held != shift {
+            self.shift_held = shift;
             cx.notify();
         }
     }
 
-    /// Rebuild the actions for the selected stable ID, preserving the chosen
-    /// action only while the same item remains selected.
-    fn update_alt_modes_for_selection(&mut self, cx: &Context<Self>) {
-        let previous_id = self.alt_mode_item_id;
-        let previous_mode = self.current_alt_mode.clone();
-        let state = self.state.read(cx);
-        let item_id = snapshot_selected_id(&self.display_indices, self.selected_index);
-        let item = item_id.and_then(|id| state.quick_items().iter().find(|item| item.id == id));
-        let Some(item) = item else {
-            self.available_alt_modes.clear();
-            self.alt_mode_item_id = None;
-            self.pending_delete = None;
-            return;
-        };
-        if previous_id != Some(item.id) {
-            self.pending_delete = None;
-            self.advanced_scroll_accumulator = 0.0;
-        }
-        let (modes, default_index) = compute_advanced_actions(item, &state.settings.image_alt_mode);
-        let index = if previous_id == Some(item.id) {
-            modes
-                .iter()
-                .position(|mode| *mode == previous_mode)
-                .unwrap_or(default_index)
-        } else {
-            default_index
-        };
-        self.advanced_favorite = item.is_favorite;
-        self.alt_mode_item_id = Some(item.id);
-        self.current_alt_mode = modes[index].clone();
-        self.current_alt_index = index;
-        self.available_alt_modes = modes;
-    }
-
-    /// Resolve an advanced action against the current snapshot. Deletion needs
-    /// a separate confirmation action so key repeat cannot delete an item.
-    pub(crate) fn resolve_advanced_action(
-        &mut self,
-        mode: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<(i64, String)> {
-        if self.mutation_blocked {
-            return None;
-        }
-        let id = self.selected_item_id(cx)?;
-        self.update_alt_modes_for_selection(cx);
-        if !self
-            .available_alt_modes
-            .iter()
-            .any(|candidate| candidate == mode)
-        {
-            return None;
-        }
-        if mode == "delete" {
-            // Keep confirmation on the same action and stable item.
-            if let Some(index) = self.available_alt_modes.iter().position(|m| m == mode) {
-                self.current_alt_index = index;
-                self.current_alt_mode = mode.to_string();
-            }
-            let confirmation_enabled = self.state.read(cx).settings.confirm_delete;
-            if confirm_quick_delete(&mut self.pending_delete, id, confirmation_enabled) {
-                return Some((id, mode.to_string()));
-            }
-            cx.notify();
-            return None;
-        }
-        self.pending_delete = None;
-        self.remember_image_paste_mode(mode, cx);
-        Some((id, mode.to_string()))
-    }
-
-    /// Image entries have multiple advanced paste choices. Other content types
-    /// currently expose a single choice determined by the item itself.
-    fn remember_image_paste_mode(&self, mode: &str, cx: &mut Context<Self>) {
-        if let Some(mode) = remembered_image_paste_mode(mode) {
-            self.state.update(cx, |state, _cx| {
-                if state.settings.image_alt_mode != mode {
-                    state.settings.image_alt_mode = mode.to_string();
-                    state.settings.save();
-                }
-            });
-        }
-    }
-
-    pub(crate) fn refresh_after_advanced_action(&mut self, item_id: i64, cx: &mut Context<Self>) {
-        self.pending_delete = None;
-        self.mutation_blocked = self.ctrl_held;
-        self.alt_mode_item_id = None;
-        self.advanced_scroll_accumulator = 0.0;
+    pub(crate) fn refresh_after_item_action(&mut self, item_id: i64, cx: &mut Context<Self>) {
         self.display_indices = self.quick_display_snapshot(cx);
         self.selected_index =
             selected_index_after_refresh(&self.display_indices, item_id, self.selected_index);
         self.normalize_with_display_snapshot(cx);
         self.ensure_selected_visible();
         self.hovered_index = None;
-        if self.ctrl_held {
-            self.update_alt_modes_for_selection(cx);
-        }
         cx.notify();
-    }
-
-    pub(crate) fn ensure_alt_modes_for_selection(&mut self, cx: &Context<Self>) -> bool {
-        self.update_alt_modes_for_selection(cx);
-        !self.available_alt_modes.is_empty()
-    }
-
-    /// Whether the currently selected item has any advanced paste modes.
-    pub(crate) fn has_alt_modes(&self) -> bool {
-        !self.available_alt_modes.is_empty()
-    }
-
-    /// Cycle the current action; paste choices are remembered on use or exit.
-    pub fn cycle_alt_mode(&mut self, delta: i32, cx: &mut Context<Self>) {
-        if self.mutation_blocked {
-            return;
-        }
-        self.update_alt_modes_for_selection(cx);
-        if self.available_alt_modes.is_empty() {
-            return;
-        }
-        let len = self.available_alt_modes.len() as i32;
-        let new_index = (self.current_alt_index as i32 + delta).rem_euclid(len) as usize;
-        self.current_alt_index = new_index;
-        self.current_alt_mode = self.available_alt_modes[new_index].clone();
-        if self.current_alt_mode != "delete" {
-            self.pending_delete = None;
-        }
-        cx.notify();
-    }
-
-    /// Items for the floating tooltip menu: (label, mode, is_selected).
-    fn tooltip_items(&self) -> Vec<(&'static str, String, bool)> {
-        if self.ctrl_held && self.mutation_blocked {
-            return vec![("松开按键后继续", "blocked".to_string(), false)];
-        }
-        if self.ctrl_held && !self.available_alt_modes.is_empty() {
-            return self
-                .available_alt_modes
-                .iter()
-                .enumerate()
-                .map(|(i, mode)| {
-                    let label = match mode.as_str() {
-                        "bitmap" => "粘贴为位图",
-                        "path" => "粘贴图片路径",
-                        "ocr" => "粘贴OCR文本",
-                        "rgb" => "粘贴为RGB",
-                        "hex" => "粘贴为HEX",
-                        "file_path" => "粘贴文件路径",
-                        "default" => "粘贴",
-                        "favorite" if self.advanced_favorite => "取消收藏",
-                        "favorite" => "收藏",
-                        "delete" if self.pending_delete == self.alt_mode_item_id => "确认删除",
-                        "delete" => "删除",
-                        _ => "高级粘贴",
-                    };
-                    (label, mode.clone(), i == self.current_alt_index)
-                })
-                .collect();
-        }
-        Vec::new()
-    }
-
-    /// Computes the tooltip Y position (right edge is fixed at 8px inset).
-    fn tooltip_position(
-        &self,
-        has_tag_row: bool,
-        has_type_bar: bool,
-        has_source_bar: bool,
-        available_indices: &[(usize, i64)],
-    ) -> Option<Pixels> {
-        if available_indices.is_empty() {
-            return None;
-        }
-
-        let visible_idx = self.selected_index.saturating_sub(self.first_visible);
-        let bars_offset = quick_bars_height(has_tag_row, has_type_bar, has_source_bar);
-
-        let row_top = visible_idx as f32 * ROW_HEIGHT + LIST_INSET + bars_offset;
-        let items = self.tooltip_items();
-        if items.is_empty() {
-            return None;
-        }
-        let separator_h = if items.iter().any(|(_, mode, _)| mode == "favorite") {
-            TOOLTIP_SEPARATOR_HEIGHT
-        } else {
-            0.0
-        };
-        let tooltip_h =
-            items.len() as f32 * TOOLTIP_ITEM_HEIGHT + TOOLTIP_PADDING * 2.0 + separator_h;
-        // Hint bar is always present now
-        let content_h = VISIBLE_ROWS as f32 * ROW_HEIGHT + LIST_INSET * 2.0 + bars_offset;
-
-        let space_below = content_h - row_top - ROW_HEIGHT;
-        let space_above = row_top;
-
-        let tooltip_y = if space_below >= tooltip_h {
-            row_top + ROW_HEIGHT
-        } else if space_above >= tooltip_h {
-            row_top - tooltip_h
-        } else {
-            (content_h - tooltip_h).max(0.0)
-        };
-
-        Some(px(tooltip_y))
     }
 
     fn theme(&self, appearance: WindowAppearance, cx: &Context<Self>) -> ClippiTheme {
@@ -1118,16 +852,302 @@ impl QuickPasteView {
     }
 }
 
+#[derive(Clone)]
+enum FavoriteContext {
+    Blank,
+    Item(i64),
+}
+
+impl QuickPasteView {
+    pub fn takes_keyboard(&self, cx: &App) -> bool {
+        !self.dialog_open && (!self.state.read(cx).settings.favorites_pinned || self.query_focused)
+    }
+    pub fn context_open(&self) -> bool {
+        self.context.is_some()
+    }
+    pub fn close_context(&mut self, cx: &mut Context<Self>) {
+        self.context = None;
+        crate::platform::keyboard_hook::set_enabled(self.takes_keyboard(cx));
+        cx.notify();
+    }
+    pub fn keep_open(&self, cx: &App) -> bool {
+        self.dialog_open
+            || self.context.is_some()
+            || self.state.read(cx).settings.favorites_pinned
+            || self.importing
+    }
+    pub(crate) fn import_payload(&mut self, payload: crate::platform::station_drop::Payload, cx: &mut Context<Self>) {
+        self.pending_drops.push_back(payload);
+        self.process_drop_queue(cx);
+    }
+    fn process_drop_queue(&mut self, cx: &mut Context<Self>) {
+        if self.importing { return; }
+        if let Some(payload) = self.pending_drops.pop_front() {
+            let images = crate::core::paths::images_dir();
+            self.start_import(move || crate::services::favorites::prepare(payload, &images), cx);
+        }
+    }
+    pub fn start_import(
+        &mut self,
+        operation: impl FnOnce() -> Result<Vec<ClipboardItem>, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.importing {
+            return;
+        }
+        self.importing = true;
+        self.status = "正在收藏…".into();
+        self._import_job = Some(cx.spawn(async move |weak, cx| {
+            let result = cx.background_spawn(async move { operation() }).await;
+            let _ = weak.update(cx, |this, cx| {
+                this.importing = false;
+                let view = cx.entity();
+                cx.defer(move |cx| view.update(cx, |view, cx| view.process_drop_queue(cx)));
+                let result = result.and_then(|items| {
+                    this.state.update(cx, |state, cx| {
+                        let result = state.import_favorites(items);
+                        cx.notify();
+                        result
+                    })
+                });
+                this.status = match result {
+                    Ok(count) => format!("已收藏 {count} 项"),
+                    Err(error) => error,
+                };
+                this.reset_scroll(cx);
+            });
+        }));
+        cx.notify();
+    }
+    #[cfg(target_os = "windows")]
+    pub(crate) fn capture_browser_url(&mut self, cx: &mut Context<Self>) {
+        if self.importing {
+            return;
+        }
+        self.status.clear();
+        let action_id = self.state.read(cx).settings.favorites_quicker_action_id.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_spawn(async move { crate::platform::launch::request_browser_url(&action_id) })
+                .await;
+            if let Err(error) = result {
+                let _ = weak.update(cx, |this, cx| {
+                    this.status = error;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_context(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let (context, position) = self.context.as_ref()?;
+        let state = self.state.read(cx);
+        let theme = self.theme(window.appearance(), cx);
+        let mut actions: Vec<(String, String)> = Vec::new();
+        match context {
+            FavoriteContext::Blank => {
+                actions.extend(
+                    [
+                        ("添加自定义条目", "new-item"),
+                        #[cfg(target_os = "windows")]
+                        ("收藏当前网址", "capture-url"),
+                        ("收藏当前文件夹", "capture-folder"),
+                        ("收藏当前剪贴板内容", "capture-clipboard"),
+                    ]
+                    .map(|(label, command)| (label.into(), command.into())),
+                );
+            }
+            FavoriteContext::Item(id) => {
+                if let Ok(Some(item)) = state.db.get_by_id(*id) {
+                    let (modes, _) =
+                        compute_advanced_actions(&item, &state.settings.image_alt_mode);
+                    for mode in modes {
+                        let label = match mode.as_str() {
+                            "bitmap" => "粘贴为位图",
+                            "path" => "粘贴图片路径",
+                            "ocr" => "粘贴 OCR 文本",
+                            "rgb" => "粘贴为 RGB",
+                            "hex" => "粘贴为 HEX",
+                            "file_path" => "粘贴文件路径",
+                            "favorite" => "取消收藏",
+                            _ => "粘贴",
+                        };
+                        actions.push((label.into(), format!("action:{id}:{mode}")));
+                    }
+                    actions.push(("以纯文本粘贴".into(), format!("plain:{id}")));
+                    actions.push(("加入中转站".into(), format!("station:{id}")));
+                    if item.content_type == ContentType::File
+                        || matches!(item.meta_type.as_str(), "link" | "path")
+                    {
+                        actions.push(("默认程序打开".into(), format!("open:{id}")));
+                    }
+                }
+                if state.db.get_by_id(*id).ok().flatten().is_some_and(|item| {
+                    !matches!(item.content_type, ContentType::Image | ContentType::File)
+                }) {
+                    actions.push(("编辑".into(), format!("edit:{id}")));
+                }
+                actions.push(("设置备注".into(), format!("note:{id}")));
+            }
+        }
+        let max_height = f32::from(window.viewport_size().height) - 10.;
+        let x = f32::from(position.x).min((f32::from(window.viewport_size().width) - 220.).max(0.));
+        let y = f32::from(position.y).min((max_height - actions.len() as f32 * 30.).max(0.));
+        let view = cx.entity();
+        let outside_view = view.clone();
+        Some(
+            div()
+                .id("favorites-context")
+                .on_mouse_down_out(move |event, _, cx| {
+                    if event.button == MouseButton::Left {
+                        outside_view.update(cx, |view, cx| view.close_context(cx));
+                        cx.stop_propagation();
+                    }
+                })
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(220.))
+                .max_h(px(max_height.max(30.)))
+                .overflow_y_scroll()
+                .p(px(5.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme.divider)
+                .bg(theme.surface)
+                .shadow_md()
+                .children(
+                    actions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (label, command))| {
+                            let view = view.clone();
+                            div()
+                                .id(("favorite-menu-action", index))
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(4.))
+                                .text_size(fs(12.))
+                                .text_color(theme.text_1)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.accent_soft))
+                                .child(label)
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    view.update(cx, |view, cx| {
+                                        view.menu_action(&command, window, cx)
+                                    });
+                                    cx.stop_propagation();
+                                })
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+    fn menu_action(&mut self, command: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.close_context(cx);
+        let (action, argument) = command.split_once(':').unwrap_or((command, ""));
+        match action {
+            "new-item" => cx.emit(QuickPasteEvent::Editor(super::favorites_dialog::Mode::New)),
+            "action" => {
+                if let Some((id, mode)) = argument.split_once(':') {
+                    if let Ok(id) = id.parse::<i64>() {
+                        let valid = self
+                            .state
+                            .read(cx)
+                            .db
+                            .get_by_id(id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|item| {
+                                compute_advanced_actions(
+                                    &item,
+                                    &self.state.read(cx).settings.image_alt_mode,
+                                )
+                                .0
+                                .iter()
+                                .any(|candidate| candidate == mode)
+                            });
+                        if valid {
+                            if let Some(mode) = remembered_image_paste_mode(mode) {
+                                self.state.update(cx, |state, _| {
+                                    state.settings.image_alt_mode = mode.into();
+                                    state.settings.save();
+                                });
+                            }
+                            cx.emit(QuickPasteEvent::PasteAlt(id, mode.into()));
+                        }
+                    }
+                }
+            }
+            "plain" => {
+                if let Ok(id) = argument.parse() {
+                    cx.emit(QuickPasteEvent::PastePlain(id));
+                }
+            }
+            "open" => {
+                if let Ok(id) = argument.parse() {
+                    cx.emit(QuickPasteEvent::Open(id));
+                }
+            }
+            "station" => {
+                if let Ok(id) = argument.parse::<i64>() {
+                    cx.emit(QuickPasteEvent::AddToStation(id));
+                }
+            }
+            "edit" | "note" => {
+                if let Ok(id) = argument.parse() {
+                    let mode = if action == "edit" {
+                        super::favorites_dialog::Mode::Edit(id)
+                    } else {
+                        super::favorites_dialog::Mode::Note(id)
+                    };
+                    cx.emit(QuickPasteEvent::Editor(mode));
+                }
+            }
+            "capture-clipboard" => self.start_import(
+                || crate::platform::clipboard::capture_favorite().map(|item| vec![item]),
+                cx,
+            ),
+            "capture-folder" => {
+                #[cfg(target_os = "windows")]
+                let target = unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize
+                };
+                #[cfg(not(target_os = "windows"))]
+                let target = 0;
+                let images = crate::core::paths::images_dir();
+                self.start_import(
+                    move || crate::services::favorites::current_folder(target, &images),
+                    cx,
+                );
+            }
+            #[cfg(target_os = "windows")]
+            "capture-url" => cx.emit(QuickPasteEvent::CaptureUrl),
+            _ => {}
+        }
+        cx.notify();
+    }
+}
+
 impl Render for QuickPasteView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::font::sync_window_rem_size(window);
         let theme = self.theme(window.appearance(), cx);
+        let viewport = window.viewport_size();
+        let window_h = f32::from(viewport.height).max(1.0);
+        let bars = quick_bars_height();
+        self.visible_rows = ((window_h - bars - HINT_BAR_HEIGHT - LIST_INSET * 2.0) / ROW_HEIGHT)
+            .floor()
+            .max(1.0) as usize;
         let view_entity = cx.entity();
 
         // 搜索框内容与空状态文案。提示文本、输入内容与光标分属不同层级：
         // 未聚焦且没有输入时只显示提示文本，聚焦后提示文本让位给输入内容与光标。
         let query_text: SharedString = self.query.clone().into();
         let empty_text: SharedString = if self.query.is_empty() {
-            "No clipboard items".into()
+            "暂无收藏内容".into()
         } else {
             "没有匹配的条目".into()
         };
@@ -1171,10 +1191,11 @@ impl Render for QuickPasteView {
         // 同时存入 `display_indices` 供交互入口解析条目身份，避免同一帧内重复扫描。
         self.display_indices = self.quick_display_snapshot(cx);
         // 剪贴板刷新、排序变化或源文件失效后，把选中/视口位置收缩回有效序列内。
-        let (selected, first) = normalize_quick_selection(
+        let (selected, first) = normalize_quick_selection_for_rows(
             self.selected_index,
             self.first_visible,
             self.display_indices.len(),
+            self.visible_rows,
         );
         self.selected_index = selected;
         self.first_visible = first;
@@ -1184,117 +1205,34 @@ impl Render for QuickPasteView {
         {
             self.hovered_index = None;
         }
-        // 归一化可能改变选中条目身份：按住高级键且浮层模式对应的条目已变化时，
-        // 重新计算高级模式，避免浮层继续显示旧条目的模式（如图片模式配文本条目）。
-        if self.ctrl_held {
-            let current_id = snapshot_selected_id(&self.display_indices, self.selected_index);
-            if current_id != self.alt_mode_item_id {
-                self.update_alt_modes_for_selection(cx);
-            }
-        }
-
-        let (type_config, filters, items_count, show_original_on_hover, pinned_tags) = {
-            let state = self.state.read(cx);
-            let filters = state.quick_filters();
-            // 置顶标签，以及本窗口当前筛选的标签：未出现在标签栏中的筛选条件无法
-            // 取消，此规则与主界面侧栏「置顶或当前筛选」一致。
-            let mut row_tag_ids = state.settings.pinned_tag_ids.clone();
-            for &id in &filters.tag_ids {
-                if !row_tag_ids.contains(&id) {
-                    row_tag_ids.push(id);
-                }
-            }
-            // Only clone tag data for the tags this row shows (avoid cloning all
-            // tags every frame)
-            let pinned_tags: Vec<(i64, String, String)> = row_tag_ids
-                .iter()
-                .filter_map(|&id| {
-                    state
-                        .tags
-                        .iter()
-                        .find(|t| t.id == id)
-                        .map(|t| (t.id, t.name.clone(), t.color.clone()))
-                })
-                .collect();
-            (
-                state.settings.type_filter_config.clone(),
-                filters.clone(),
-                self.display_indices.len(),
-                state.settings.show_original_on_hover,
-                pinned_tags,
-            )
-        };
-
-        let has_type_bar = !type_config.is_empty();
-        let has_tag_row = !pinned_tags.is_empty();
-        let has_source_bar = self.state.read(cx).settings.show_source_app_filter();
-        let fav_active = filters.is_favorites_active();
-
-        // ── Tag compact mode detection ──
-        // Estimate total tag width; if it overflows the row, switch to flex_1 equal division.
-        let tag_avail = QUICK_WINDOW_WIDTH - HORIZONTAL_PADDING * 2.0;
-        let tag_gap = 4.0;
-        let char_est: f32 = 6.5; // rough char width at 10px font
-        let tag_pad: f32 = 12.0; // px(6.0) * 2
-        let total_est: f32 = pinned_tags
-            .iter()
-            .map(|(_, name, _)| name.chars().count() as f32 * char_est + tag_pad)
-            .sum();
-        let gaps = (pinned_tags.len().max(1) - 1) as f32 * tag_gap;
-        let tag_compact = (total_est + gaps) > tag_avail * 0.88;
-
-        // ── Dynamic type filter sizing ──
-        let visible_type_entries = visible_filter_types(&type_config);
-        let visible_count = visible_type_entries.len().max(1) as f32;
-        // Use design width constant so sizing is deterministic — viewport
-        // may vary on first paint before SetWindowPos enforces correct size.
-        let fav_space = if has_type_bar {
-            FAV_BUTTON_SIZE + FAV_BUTTON_GAP
-        } else {
-            0.0
-        };
-        let type_bar_avail = QUICK_WINDOW_WIDTH - HORIZONTAL_PADDING * 2.0 - fav_space;
-        let text_gap_total = 4.0 * (visible_count - 1.0).max(0.0); // TYPE_FILTER_TEXT_GAP
-        let type_slot_width = (type_bar_avail - text_gap_total).max(0.0) / visible_count;
-        let icon_only = type_slot_width < 50.0; // TYPE_FILTER_TEXT_MIN_SLOT_WIDTH
-        let filter_gap = if icon_only { 3.0 } else { 4.0 };
-        let inactive_bg = if theme.bg == rgb(0x191a1b) {
-            rgba(0xffffff0a)
-        } else {
-            rgba(0x00000008)
-        };
-
-        let window_h = calc_quick_window_height(has_tag_row, has_type_bar, has_source_bar);
-        let source_bar = has_source_bar.then(|| {
-            let state = self.state.clone();
-            let view = view_entity.clone();
-            source_app_filter_bar(
-                self.state.read(cx),
-                &filters,
-                &theme,
-                &self.source_scroll,
-                view_entity.entity_id(),
-                super::components::scroll_filter_bar::ScrollFilterLayout {
-                    chip_width: source_app_chip_width(
-                        QUICK_WINDOW_WIDTH,
-                        visible_type_entries.len(),
-                        filter_gap,
-                    ),
-                    chip_gap: filter_gap,
-                    scroll_left: &self.source_scroll_left,
-                },
-                move |name, cx| {
-                    state.update(cx, |state, cx| {
-                        state.quick_set_source_app_filter(name);
-                        cx.notify();
-                    });
-                    view.update(cx, |view, cx| view.reset_scroll(cx));
-                },
-            )
-        });
+        let items_count = self.display_indices.len();
+        let show_original_on_hover = self.state.read(cx).settings.show_original_on_hover;
+        let filters = super::filter_bar::visible_filter_types(
+            &self.state.read(cx).settings.type_filter_config,
+        );
+        let pinned = self.state.read(cx).settings.favorites_pinned;
+        let context_menu = self.render_context(window, cx);
         div()
-            .w(px(QUICK_WINDOW_WIDTH))
-            .h(px(window_h))
+            .font_family(gpui_component::Theme::global(cx).font_family.clone())
+            .text_size(fs(13.))
+            .relative()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.import_payload(
+                    crate::platform::station_drop::Payload::Paths(paths.paths().to_vec()),
+                    cx,
+                );
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.context = Some((FavoriteContext::Blank, event.position));
+                    crate::platform::keyboard_hook::set_enabled(true);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .size_full()
             // Paint the entire rectangular window. Windows clips it with the
             // DWM frame and macOS with the rounded `NSWindow` content layer, so
             // both are antialiased by the system. Only Linux has no frame to lean
@@ -1313,257 +1251,194 @@ impl Render for QuickPasteView {
             .flex_col()
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _window, cx| {
                 let pixel = ev.delta.pixel_delta(px(16.0));
-                if advanced_modifier_pressed(ev.modifiers) {
-                    if matches!(ev.touch_phase, TouchPhase::Started) {
-                        this.advanced_scroll_accumulator = 0.0;
-                    }
-                    let step =
-                        advanced_scroll_step(&mut this.advanced_scroll_accumulator, ev.delta);
-                    if step != 0 {
-                        this.cycle_alt_mode(step, cx);
-                    }
-                    if matches!(ev.touch_phase, TouchPhase::Ended) {
-                        this.advanced_scroll_accumulator = 0.0;
-                    }
-                } else {
-                    // Extract f32 from Pixels via Div (Pixels / Pixels = f32).
-                    let dy = pixel.y / px(1.0);
-                    // Reset accumulator on direction change to avoid momentum carry-over.
-                    if dy.signum() != this.scroll_accumulator.signum()
-                        && this.scroll_accumulator != 0.0
-                    {
-                        this.scroll_accumulator = 0.0;
-                    }
-                    this.scroll_accumulator += dy;
-                    // Page-flip threshold: ROW_HEIGHT pixels triggers one page scroll.
-                    let threshold = ROW_HEIGHT;
-                    while this.scroll_accumulator <= -threshold {
-                        this.scroll_accumulator += threshold;
-                        this.select_next_page(cx);
-                    }
-                    while this.scroll_accumulator >= threshold {
-                        this.scroll_accumulator -= threshold;
-                        this.select_previous_page(cx);
-                    }
+                // Extract f32 from Pixels via Div (Pixels / Pixels = f32).
+                let dy = pixel.y / px(1.0);
+                // Reset accumulator on direction change to avoid momentum carry-over.
+                if dy.signum() != this.scroll_accumulator.signum() && this.scroll_accumulator != 0.0
+                {
+                    this.scroll_accumulator = 0.0;
+                }
+                this.scroll_accumulator += dy;
+                // Page-flip threshold: ROW_HEIGHT pixels triggers one page scroll.
+                let threshold = ROW_HEIGHT;
+                while this.scroll_accumulator <= -threshold {
+                    this.scroll_accumulator += threshold;
+                    this.select_next_page(cx);
+                }
+                while this.scroll_accumulator >= threshold {
+                    this.scroll_accumulator -= threshold;
+                    this.select_previous_page(cx);
                 }
             }))
-            // ── Top bar (always visible: type filters + favorites button) ──
             .child(
                 div()
+                    .h(px(FAVORITES_TITLE_HEIGHT))
+                    .px(px(HORIZONTAL_PADDING))
+                    .flex()
+                    .items_center()
+                    .text_size(fs(12.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.text_1)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(if self.status.is_empty() {
+                                "收藏面板".to_string()
+                            } else {
+                                self.status.clone()
+                            })
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        div()
+                            .id("favorites-pin")
+                            .text_size(fs(10.))
+                            .px(px(7.))
+                            .cursor_pointer()
+                            .text_color(if pinned { theme.accent } else { theme.text_2 })
+                            .child(if pinned { "取消置顶" } else { "置顶" })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| {
+                                        state.settings.favorites_pinned =
+                                            !state.settings.favorites_pinned;
+                                        state.settings.save();
+                                        cx.notify();
+                                    });
+                                    if this.state.read(cx).settings.favorites_pinned {
+                                        this.blur_query(cx);
+                                        crate::platform::keyboard_hook::set_enabled(false);
+                                    } else {
+                                        crate::platform::keyboard_hook::set_enabled(true);
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .children(
+                        [
+                            (FavoritesSort::Manual, "手动"),
+                            (FavoritesSort::Time, "时间↓"),
+                            (FavoritesSort::Name, "名称↑"),
+                        ]
+                        .into_iter()
+                        .map(|(mode, label)| {
+                            let view = view_entity.clone();
+                            let active = self.state.read(cx).settings.favorites_sort == mode;
+                            div()
+                                .id(("favorites-sort", mode as usize))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_size(fs(10.))
+                                .cursor_pointer()
+                                .text_color(if active { theme.accent } else { theme.text_2 })
+                                .when(active, |button| button.bg(theme.accent_soft))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    view.update(cx, |view, cx| {
+                                        view.state.update(cx, |state, cx| {
+                                            state.set_favorites_sort(mode);
+                                            cx.notify();
+                                        });
+                                        view.reset_scroll(cx);
+                                    });
+                                })
+                                .child(label)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("favorites-type-scroll")
+                    .overflow_x_scroll()
                     .h(px(TYPE_BAR_HEIGHT))
                     .px(px(HORIZONTAL_PADDING))
                     .flex()
                     .items_center()
-                    .gap(px(filter_gap))
-                    // Type filter buttons area (only when has_type_bar, takes remaining space)
-                    .when(has_type_bar, |row| {
-                        row.child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .gap(px(filter_gap))
-                                .children(visible_type_entries.iter().map(|entry| {
-                                    let active = filters.is_type_active(entry.key);
-                                    let (icon, label) = filter_type_display(entry.key)
-                                        .unwrap_or(("\u{e606}", "".into()));
-                                    let key = entry.key;
-                                    let t = theme.clone();
-                                    let app_state = self.state.clone();
-                                    let filter_text = if active { rgb(0xffffff) } else { t.text_2 };
-                                    div()
-                                        .h(px(22.0))
-                                        .when(icon_only, |b| {
-                                            b.flex_1().min_w(px(0.0)).justify_center()
-                                        })
-                                        .when(!icon_only, |b| {
-                                            b.flex_1()
-                                                .min_w(px(0.0))
-                                                .justify_center()
-                                                .px(px(5.0))
-                                                .gap(px(2.0))
-                                        })
-                                        .rounded(px(5.0))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .bg(if active { t.accent } else { inactive_bg })
-                                        .cursor(CursorStyle::PointingHand)
-                                        .on_mouse_down(MouseButton::Left, {
-                                            let s = app_state.clone();
-                                            let k = key;
-                                            let v = view_entity.clone();
-                                            move |_, _window, cx| {
-                                                s.update(cx, |s, _cx| {
-                                                    s.quick_toggle_type_filter(k);
-                                                });
-                                                v.update(cx, |view, cx| view.reset_scroll(cx));
-                                            }
-                                        })
-                                        .child(
-                                            div()
-                                                .text_size(fs(12.0))
-                                                .font_family("iconfont")
-                                                .text_color(filter_text)
-                                                .child(icon),
-                                        )
-                                        .when(!icon_only, |b| {
-                                            b.child(
-                                                div()
-                                                    .text_size(fs(11.0))
-                                                    .text_color(filter_text)
-                                                    .child(label),
-                                            )
-                                        })
-                                        .into_any_element()
-                                })),
-                        )
-                    })
-                    // Spacer to push fav button to the right when no type filters are shown.
-                    .when(!has_type_bar, |row| row.child(div().flex_1()))
-                    // Favorites filter button (always visible, fixed width, right-aligned)
+                    .gap(px(5.))
                     .child(
                         div()
-                            .w(px(FAV_BUTTON_SIZE))
-                            .h(px(FAV_BUTTON_SIZE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor(CursorStyle::PointingHand)
-                            .on_mouse_down(MouseButton::Left, {
-                                let s = self.state.clone();
-                                let v = view_entity.clone();
-                                move |_, _window, cx| {
-                                    s.update(cx, |s, _cx| {
-                                        s.quick_toggle_favorites_filter();
-                                    });
-                                    v.update(cx, |view, cx| view.reset_scroll(cx));
-                                }
+                            .id("favorites-type-all")
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .text_size(fs(11.))
+                            .text_color(if self.active_type.is_none() {
+                                theme.accent
+                            } else {
+                                theme.text_2
                             })
+                            .font_weight(if self.active_type.is_none() {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::default()
+                            })
+                            .cursor_pointer()
+                            .when(self.active_type.is_none(), |button| {
+                                button.bg(theme.accent_soft)
+                            })
+                            .child("全部")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_type = None;
+                                    this.reset_scroll(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .children(filters.into_iter().map(|filter| {
+                        let key = filter.key;
+                        let selected = self.active_type.as_deref() == Some(key);
+                        let color = if selected { theme.accent } else { theme.text_2 };
+                        div()
+                            .id(SharedString::from(format!("favorites-type-{key}")))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(2.))
+                            .cursor_pointer()
+                            .when(selected, |button| button.bg(theme.accent_soft))
                             .child(
                                 div()
-                                    .text_size(fs(14.0))
                                     .font_family("iconfont")
-                                    .text_color(if fav_active {
-                                        theme.fav_color
+                                    .text_size(fs(12.))
+                                    .text_color(color)
+                                    .child(filter.icon),
+                            )
+                            .child(
+                                div()
+                                    .text_size(fs(11.))
+                                    .text_color(color)
+                                    .font_weight(if selected {
+                                        FontWeight::BOLD
                                     } else {
-                                        theme.text_2
+                                        FontWeight::default()
                                     })
-                                    .child("\u{e630}"),
-                            ),
-                    ),
+                                    .child(filter.label_key.text()),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.active_type = if this.active_type.as_deref() == Some(key) {
+                                        None
+                                    } else {
+                                        Some(key.to_string())
+                                    };
+                                    this.reset_scroll(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                    })),
             )
-            .when(has_type_bar, |parent| {
-                parent.child(div().h(px(1.0)).w_full().bg(theme.divider))
-            })
-            .when_some(source_bar, |parent, bar| {
-                parent
-                    .child(
-                        div()
-                            .h(px(SOURCE_ROW_HEIGHT))
-                            .flex()
-                            .items_center()
-                            .child(bar),
-                    )
-                    .child(div().h(px(1.)).w_full().bg(theme.divider))
-            })
-            // ── Pinned tag row ──
-            .when(has_tag_row, |parent| {
-                parent.child(
-                    div()
-                        .h(px(TAG_ROW_HEIGHT))
-                        .px(px(HORIZONTAL_PADDING))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .children(pinned_tags.iter().map(|(id, name, color_hex)| {
-                            let active = filters.tag_ids.contains(id);
-                            let tag_color = parse_hex_for_tag(color_hex);
-                            let tag_id = *id;
-                            let indicator_target: f32 = if active { 1.0 } else { 0.0 };
-                            let indicator_transition = window
-                                .use_keyed_transition(
-                                    ("quick-tag-indicator", tag_id as u64),
-                                    cx,
-                                    TAG_INDICATOR_ANIM_DURATION,
-                                    move |_, _| indicator_target,
-                                )
-                                .with_easing(quick_tag_indicator_ease);
-                            indicator_transition.update(cx, |value, _cx| {
-                                *value = indicator_target;
-                            });
-                            let indicator_progress = (*indicator_transition.evaluate(window, cx))
-                                .clamp(0.0_f32, 1.0_f32);
-                            let indicator_offset = (1.0_f32 - indicator_progress) / 2.0_f32;
-                            let app_state = self.state.clone();
-                            let tag_name = name.clone();
-                            let tag_name_for_tip = name.clone();
-                            div()
-                                .id(("quick-tag", tag_id as u64))
-                                .h(px(20.0))
-                                .px(px(6.0))
-                                .rounded(px(4.0))
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .when(tag_compact, |d| d.flex_1().min_w(px(0.0)))
-                                .when(!tag_compact, |d| d.max_w(px(120.0)))
-                                .overflow_hidden()
-                                .text_size(fs(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .bg(if active {
-                                    theme.accent_overlay()
-                                } else {
-                                    tag_color
-                                })
-                                .text_color(if active { tag_color } else { rgb(0xffffff) })
-                                .cursor(CursorStyle::PointingHand)
-                                .when(tag_compact, move |d| {
-                                    let tip = tag_name_for_tip;
-                                    d.tooltip(move |window, cx| {
-                                        let tip = tip.clone();
-                                        Tooltip::element(move |_window, _cx| {
-                                            div().text_size(fs(10.)).child(tip.clone())
-                                        })
-                                        .build(window, cx)
-                                    })
-                                })
-                                .on_mouse_down(MouseButton::Left, {
-                                    let s = app_state.clone();
-                                    let v = view_entity.clone();
-                                    move |_, _window, cx| {
-                                        s.update(cx, |s, _cx| {
-                                            s.quick_toggle_tag_filter(tag_id);
-                                        });
-                                        v.update(cx, |view, cx| view.reset_scroll(cx));
-                                    }
-                                })
-                                .when(indicator_progress > 0.01, |d| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .left(relative(indicator_offset))
-                                            .bottom(px(0.0))
-                                            .w(relative(indicator_progress))
-                                            .h(px(4.0))
-                                            .rounded_b(px(4.0))
-                                            .bg(theme.accent),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(tag_name),
-                                )
-                                .into_any_element()
-                        })),
-                )
-            })
-            .when(has_tag_row, |parent| {
-                parent.child(div().h(px(1.0)).w_full().bg(theme.divider))
-            })
             // ── List viewport ──
             // Outer container has overflow_hidden + rounded(10px) so all
             // corners are clipped uniformly — no separate inset radius needed.
@@ -1617,7 +1492,7 @@ impl Render for QuickPasteView {
                             .map(
                                 move |(
                                     slot,
-                                    _item_id,
+                                    item_id,
                                     is_favorite,
                                     icon,
                                     color_swatch,
@@ -1636,6 +1511,7 @@ impl Render for QuickPasteView {
                                     let selected = index == selected_index;
                                     let t = t.clone();
                                     let ve = view_entity.clone();
+                                    let drag_label: String = preview.chars().take(48).collect();
 
                                     let row_terms = terms.clone();
                                     let note_matches = !row_terms.is_empty()
@@ -1650,15 +1526,10 @@ impl Render for QuickPasteView {
                                                 )
                                             },
                                         ));
-                                    let show_note = shows_note_preview(
-                                        &note,
-                                        note_matches,
-                                        content_matches,
-                                        show_original_on_hover,
-                                        selected,
-                                    );
+                                    let show_note = !(note.is_empty()
+                                        || show_original_on_hover && selected
+                                        || content_matches && !note_matches);
                                     let content_cell = if show_note {
-                                        // Note takes precedence for every content type, including images.
                                         quick_line_cell(
                                             note,
                                             &row_terms,
@@ -1780,7 +1651,45 @@ impl Render for QuickPasteView {
                                         .into_any_element()
                                     };
 
-                                    div()
+                                    let drag = ReorderDrag::new(ReorderKey::Favorite(item_id), {
+                                        let text = drag_label.clone();
+                                        let theme = t.clone();
+                                        move || {
+                                            div()
+                                                .h(px(ROW_HEIGHT))
+                                                .bg(theme.surface)
+                                                .px(px(10.))
+                                                .child(text.clone())
+                                                .into_any_element()
+                                        }
+                                    });
+                                    let handle = reorder::drag_source(
+                                        reorder::drag_grip(&t)
+                                            .id(("favorite-grip", item_id as u64))
+                                            .cursor(reorder::GRAB_CURSOR)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            }),
+                                        drag.clone(),
+                                    );
+                                    let row = div()
+                                        .id(("favorite-row", item_id as u64))
+                                        .on_mouse_down(MouseButton::Right, {
+                                            let view = ve.clone();
+                                            move |event: &MouseDownEvent, _, cx| {
+                                                view.update(cx, |view, cx| {
+                                                    view.context = Some((
+                                                        FavoriteContext::Item(item_id),
+                                                        event.position,
+                                                    ));
+                                                    crate::platform::keyboard_hook::set_enabled(
+                                                        true,
+                                                    );
+                                                    cx.notify();
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
                                         .relative()
                                         .h(px(ROW_HEIGHT))
                                         .flex_shrink_0()
@@ -1825,6 +1734,13 @@ impl Render for QuickPasteView {
                                             let ve2 = ve.clone();
                                             let ve3 = ve.clone();
                                             move |ev, _window, cx| {
+                                                if ve2.read(cx).context_open() {
+                                                    ve2.update(cx, |view, cx| {
+                                                        view.close_context(cx)
+                                                    });
+                                                    cx.stop_propagation();
+                                                    return;
+                                                }
                                                 // Single-click: select + paste。
                                                 // 不直接发送渲染时捕获的 item_id：由视图基于
                                                 // 当前画面快照重新解析 ID 并复验，避免源文件在
@@ -1844,30 +1760,34 @@ impl Render for QuickPasteView {
                                                                 id,
                                                             ));
                                                         });
-                                                    } else if advanced_modifier_pressed(
-                                                        ev.modifiers,
-                                                    ) {
-                                                        let result = ve2.update(cx, |view, cx| {
-                                                            view.ensure_alt_modes_for_selection(cx);
-                                                            let mode =
-                                                                view.current_alt_mode.clone();
-                                                            view.resolve_advanced_action(&mode, cx)
-                                                        });
-                                                        if let Some((id, mode)) = result {
-                                                            ve3.update(cx, |_, cx| {
-                                                                cx.emit(QuickPasteEvent::PasteAlt(
-                                                                    id, mode,
-                                                                ));
-                                                            });
-                                                        }
                                                     } else {
-                                                        ve3.update(cx, |_, cx| {
-                                                            cx.emit(QuickPasteEvent::Paste(id));
+                                                        ve3.update(cx, |view, cx| {
+                                                            let opens = view
+                                                                .state
+                                                                .read(cx)
+                                                                .db
+                                                                .get_by_id(id)
+                                                                .ok()
+                                                                .flatten()
+                                                                .is_some_and(|item| {
+                                                                    item.content_type
+                                                                        == ContentType::File
+                                                                        || matches!(
+                                                                            item.meta_type.as_str(),
+                                                                            "link" | "path"
+                                                                        )
+                                                                });
+                                                            cx.emit(if opens {
+                                                                QuickPasteEvent::Open(id)
+                                                            } else {
+                                                                QuickPasteEvent::Paste(id)
+                                                            });
                                                         });
                                                     }
                                                 }
                                             }
                                         })
+                                        .child(handle)
                                         // Slot number badge
                                         .child(
                                             div()
@@ -1942,89 +1862,35 @@ impl Render for QuickPasteView {
                                                 .text_color(t.text_3)
                                                 .whitespace_nowrap()
                                                 .child(time),
-                                        )
-                                        .into_any_element()
+                                        );
+                                    let row = reorder::track_drag_bounds(row, &drag);
+                                    reorder::drop_target(
+                                        row,
+                                        ReorderKey::Favorite(item_id),
+                                        false,
+                                        &t,
+                                        {
+                                            let view = ve.clone();
+                                            move |source, after, _, cx| {
+                                                let ReorderKey::Favorite(source_id) = source;
+                                                view.update(cx, |view, cx| {
+                                                    view.state.update(cx, |state, cx| {
+                                                        state.reorder_favorite(
+                                                            source_id, item_id, after,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                    view.refresh_after_item_action(source_id, cx);
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .into_any_element()
                                 },
                             )
                             .collect::<Vec<_>>()
                     }),
             )
-            // ── Floating tooltip (advanced modifier held only) ──
-            .when(self.ctrl_held, |parent| {
-                let items = self.tooltip_items();
-                if items.is_empty() {
-                    return parent;
-                }
-                let tooltip_y = self.tooltip_position(
-                    has_tag_row,
-                    has_type_bar,
-                    has_source_bar,
-                    &self.display_indices,
-                );
-                let Some(tip_y) = tooltip_y else {
-                    return parent;
-                };
-                let t = theme.clone();
-                parent.child(
-                    div()
-                        .absolute()
-                        .top(tip_y)
-                        .right(px(8.0))
-                        .bg(t.surface)
-                        .border(px(1.0))
-                        .border_color(t.divider)
-                        .rounded(px(6.0))
-                        .px(px(TOOLTIP_PADDING))
-                        .py(px(TOOLTIP_PADDING))
-                        .flex()
-                        .flex_col()
-                        .children(items.iter().map(move |(label, mode, selected)| {
-                            let selected = *selected;
-                            let text_color = match mode.as_str() {
-                                "favorite" => t.fav_color,
-                                "delete" => t.danger,
-                                _ if selected => t.accent,
-                                _ => t.text_1,
-                            };
-                            div()
-                                .flex()
-                                .flex_col()
-                                .when(mode == "favorite", |group| {
-                                    group.child(
-                                        div()
-                                            .h(px(1.0))
-                                            .my(px((TOOLTIP_SEPARATOR_HEIGHT - 1.0) / 2.0))
-                                            .bg(t.divider),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .h(px(TOOLTIP_ITEM_HEIGHT))
-                                        .px(px(8.0))
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .bg(if selected {
-                                            t.accent_overlay()
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(text_color)
-                                        .text_size(fs(12.0))
-                                        .child(
-                                            div()
-                                                .w(px(14.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(if selected { "●" } else { "" }),
-                                        )
-                                        .child(*label),
-                                )
-                        })),
-                )
-            })
             // ── Bottom hint bar: hints on the left, search field on the right ──
             .child(
                 div()
@@ -2067,20 +1933,6 @@ impl Render for QuickPasteView {
                                         "Shift 纯文本粘贴"
                                     } else {
                                         "Shift 纯文本"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .when(self.ctrl_held, |s| {
-                                        s.text_size(fs(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.accent)
-                                    })
-                                    .child(if self.ctrl_held {
-                                        format!("{} 高级功能", advanced_modifier_label())
-                                    } else {
-                                        format!("{} 高级功能", advanced_modifier_label())
                                     }),
                             ),
                     )
@@ -2133,6 +1985,7 @@ impl Render for QuickPasteView {
                             ),
                     ),
             )
+            .children(context_menu)
     }
 }
 
@@ -2318,24 +2171,6 @@ fn quick_line_cell(
 /// 是否展示备注行。
 ///
 /// 备注为空时不展示；按住「显示原文」查看选中项时不展示；搜索命中内容却没命中
-/// 备注时不展示——否则这一行只显示备注，用户看不出它为什么命中。规则与主列表
-/// 卡片一致（`clipboard_card` 的 `show_note_preview`）。
-fn shows_note_preview(
-    note: &str,
-    note_matches: bool,
-    content_matches: bool,
-    show_original_on_hover: bool,
-    selected: bool,
-) -> bool {
-    !(note.is_empty() || show_original_on_hover && selected || (content_matches && !note_matches))
-}
-
-fn parse_hex_for_tag(hex: &str) -> Rgba {
-    use crate::core::types::parse_hex_color;
-    parse_hex_color(hex)
-        .map(|(r, g, b)| rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
-        .unwrap_or(rgb(0x3b82f6))
-}
 
 /// Pick a border color that contrasts with the swatch's perceived brightness.
 /// Light colors get a dark border, dark colors get a light border — so the
@@ -2353,29 +2188,24 @@ fn color_border_for_swatch(swatch: Rgba) -> Rgba {
 }
 
 #[cfg(test)]
-mod tests {
+mod favorites_resize_tests {
+    use super::normalize_quick_selection_for_rows;
     #[test]
-    fn source_row_expands_the_popup_without_shrinking_the_list() {
-        for has_tag in [false, true] {
-            for has_type in [false, true] {
-                let without = super::calc_quick_window_height(has_tag, has_type, false);
-                let with = super::calc_quick_window_height(has_tag, has_type, true);
-                assert_eq!(with - without, super::SOURCE_ROW_HEIGHT + 1.);
-                let bars = super::quick_bars_height(has_tag, has_type, true);
-                assert_eq!(
-                    with - bars - super::HINT_BAR_HEIGHT,
-                    super::VISIBLE_ROWS as f32 * super::ROW_HEIGHT + super::LIST_INSET * 2.
-                );
-            }
-        }
+    fn viewport_rows_follow_resize_without_losing_selection() {
+        assert_eq!(normalize_quick_selection_for_rows(9, 0, 20, 10), (9, 0));
+        assert_eq!(normalize_quick_selection_for_rows(9, 0, 20, 3), (9, 7));
+        assert_eq!(normalize_quick_selection_for_rows(2, 7, 4, 3), (2, 2));
     }
+}
+
+#[cfg(test)]
+mod tests {
 
     // 注意：不使用 `use super::*`——quick_paste.rs 顶层 `use gpui::*` 会带入
     // gpui 的 `test` 属性宏，与 `#[test]` 冲突导致递归展开错误。
     use super::{
         collect_quick_item_indices, compute_alt_modes, is_quick_item_available,
-        normalize_quick_selection, quick_item_available_by_id, shows_note_preview,
-        snapshot_selected_id, VISIBLE_ROWS,
+        normalize_quick_selection, quick_item_available_by_id, snapshot_selected_id, VISIBLE_ROWS,
     };
     use crate::core::types::FileInfo;
     use crate::core::types::{ClipboardItem, ContentType, FileData, RichData};
@@ -2405,7 +2235,7 @@ mod tests {
             source_app_name: String::new(),
             source_app_icon: String::new(),
             size: 0,
-            tags: Vec::new(),
+            transfer_badges: Vec::new(),
             meta_type: String::new(),
             custom_hotkey: String::new(),
             custom_hotkey_format: String::new(),
@@ -2629,71 +2459,14 @@ mod tests {
     }
 
     #[test]
-    fn advanced_scroll_accumulates_precise_deltas_and_keeps_wheel_notches() {
-        use gpui::{point, px, ScrollDelta};
-        let mut accumulated = 0.0;
-        let pixels = |x, y| ScrollDelta::Pixels(point(px(x), px(y)));
-        let lines = |x, y| ScrollDelta::Lines(point(x, y));
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, pixels(0.0, -20.0)),
-            0
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, pixels(0.0, -20.0)),
-            0
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, pixels(0.0, -16.0)),
-            1
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, pixels(0.0, 0.0)),
-            0
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, pixels(-20.0, 2.0)),
-            0
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, pixels(20.0, 0.0)),
-            0
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, pixels(36.0, 0.0)),
-            -1
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, pixels(0.0, -500.0)),
-            1
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, lines(0.0, 3.0)),
-            -1
-        );
-        assert_eq!(accumulated, 0.0);
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, lines(0.0, -0.25)),
-            0
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, lines(0.0, -0.25)),
-            0
-        );
-        assert_eq!(
-            super::advanced_scroll_step(&mut accumulated, lines(0.0, -0.5)),
-            1
-        );
-    }
-
-    #[test]
-    fn advanced_menu_keeps_favorite_between_paste_and_delete_after_unfavorite() {
+    fn context_menu_keeps_favorite_action_after_unfavorite() {
         let mut item = text_item(42);
         item.is_favorite = true;
         let (before, _) = super::compute_advanced_actions(&item, "bitmap");
         item.is_favorite = false;
         let (after, default) = super::compute_advanced_actions(&item, "bitmap");
         assert_eq!(before, after);
-        assert_eq!(after, ["default", "favorite", "delete"]);
+        assert_eq!(after, ["default", "favorite"]);
         assert_eq!(after[(default + 1) % after.len()], "favorite");
         assert_eq!(after[(2 + after.len() - 1) % after.len()], "favorite");
     }
@@ -2726,21 +2499,6 @@ mod tests {
         ] {
             assert_eq!(super::remembered_image_paste_mode(mode), None);
         }
-    }
-
-    #[test]
-    fn deleting_requires_two_activations_for_the_same_item() {
-        let mut pending = None;
-        assert!(!super::confirm_quick_delete(&mut pending, 1, true));
-        assert!(!super::confirm_quick_delete(&mut pending, 2, true));
-        assert!(super::confirm_quick_delete(&mut pending, 2, true));
-        assert!(!super::confirm_quick_delete(&mut pending, 2, true));
-        assert!(super::confirm_quick_delete(&mut pending, 2, true));
-        assert!(super::confirm_quick_delete(&mut pending, 1, false));
-        assert_eq!(pending, None);
-        assert!(!super::confirm_quick_delete(&mut pending, 1, true));
-        assert!(super::confirm_quick_delete(&mut pending, 1, false));
-        assert_eq!(pending, None);
     }
 
     #[test]
@@ -2781,23 +2539,5 @@ mod tests {
         assert_eq!(normalize_quick_selection(5, 0, 7), (5, 1));
         // 选中在视口上方 → 视口跟随上移。
         assert_eq!(normalize_quick_selection(2, 4, 7), (2, 2));
-    }
-
-    #[test]
-    fn search_preview_prefers_the_side_that_matched() {
-        // 没有搜索词：备注照常优先（现状不变）。
-        assert!(shows_note_preview("my note", false, false, false, false));
-        // 命中内容、备注不含搜索词：备注让位，否则这一行看不出为什么命中。
-        assert!(!shows_note_preview("my note", false, true, false, false));
-        // 备注自己命中：显示备注，高亮画在备注上。
-        assert!(shows_note_preview("my note", true, true, false, false));
-        // 内容与备注都命中：备注优先，与主列表卡片一致。
-        assert!(shows_note_preview("my note", true, true, true, false));
-        // 备注为空：永远不显示备注行。
-        assert!(!shows_note_preview("", false, false, false, false));
-        // 选中项按住「显示原文」：即使命中的是备注也显示内容。
-        assert!(!shows_note_preview("my note", true, false, true, true));
-        // 未选中时「显示原文」不生效。
-        assert!(shows_note_preview("my note", false, false, true, false));
     }
 }

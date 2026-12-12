@@ -60,6 +60,7 @@ impl AnalysisWorker {
                     break;
                 };
 
+                let _wake = crate::services::poll_loop::WakeOnDrop;
                 if job.do_links {
                     run_link_analysis(&job, &needs_refresh);
                 }
@@ -253,6 +254,19 @@ impl GpuiClipboardService {
         let mut changed = false;
 
         for mut item in pending {
+            let cleaned = if state.settings.remove_blank_lines {
+                let original = item.full_text.clone();
+                let changed = crate::core::text_cleanup::remove_blank_lines(&mut item);
+                if changed {
+                    state.replace_copied_text(&original, &item.full_text);
+                }
+                changed
+            } else {
+                false
+            };
+            if cleaned && item.full_text.is_empty() {
+                continue;
+            }
             if state.settings.copy_as_plain_text && item.content_type == ContentType::RichText {
                 item.content_type = ContentType::PlainText;
                 item.rich_data.clear();
@@ -312,7 +326,7 @@ impl GpuiClipboardService {
             // the listener detects a PlainText item with empty rich_data. If
             // the content_hash matches an existing RichText record, carry over
             // rich_data so it isn't overwritten by the upsert below.
-            if !state.settings.copy_as_plain_text && item.rich_data.is_empty() {
+            if !cleaned && !state.settings.copy_as_plain_text && item.rich_data.is_empty() {
                 if let Some(existing) =
                     existing_record(&mut existing_cache, &state.db, content_hash)
                 {
@@ -326,16 +340,31 @@ impl GpuiClipboardService {
                 }
             }
 
+            let upsert_started = std::time::Instant::now();
             if let Err(err) = state.db.upsert(&item) {
                 log::error!("Failed to upsert clipboard item: {err}");
                 continue;
             }
+            let database_path = state.settings.resolve_db_path();
+            let db_bytes = std::fs::metadata(&database_path).map_or(0, |meta| meta.len());
+            let wal_bytes = std::fs::metadata(format!("{}-wal", database_path.display()))
+                .map_or(0, |meta| meta.len());
+            log::info!(
+                "clipboard upsert kind={} ms={} text_bytes={} rich_bytes={} file_bytes={} db_bytes={} wal_bytes={}",
+                item.content_type.as_str(),
+                upsert_started.elapsed().as_millis(),
+                item.full_text.len(),
+                item.rich_data.len(),
+                item.file_data.len(),
+                db_bytes,
+                wal_bytes,
+            );
+
+            state.publish_copy_preview(&item);
 
             // Play copy sound on every successful clipboard detection.
             // This confirms the copy *action* (not new data) to the user.
-            if state.settings.copy_sound_enabled {
-                crate::services::copy_sound::play_copy_sound(&state.settings.copy_sound_file);
-            }
+
 
             if state.should_mark_sync_dirty(&item) {
                 state.sync_dirty.store(true, Ordering::SeqCst);
@@ -392,7 +421,18 @@ impl GpuiClipboardService {
             }
         }
 
-        (changed || needs_reload || pending_images_changed) && windows_visible
+        let should_redraw = (changed || needs_reload || pending_images_changed) && windows_visible;
+
+        // Clipboard capture allocates temporary buffers even while every
+        // window is hidden. Once those buffers have been consumed and the
+        // database/UI work is done, let Windows reclaim their resident pages
+        // just as it does when a window loses focus. Do not checkpoint here:
+        // that would add disk writes to every copy.
+        if changed && !windows_visible {
+            crate::platform::util::request_working_set_trim();
+        }
+
+        should_redraw
     }
 
     /// Log once per hidden episode that the UI reload was deferred.
@@ -469,7 +509,7 @@ fn run_qr_analysis(job: &AnalysisJob, needs_refresh: &AtomicBool) {
     match crate::core::qr::detect_qr(path) {
         Ok(Some(text)) => {
             let resolved = crate::core::paths::resolve_db_path(&job.db_path);
-            if let Ok(db) = crate::core::db::Database::open(&resolved.to_string_lossy()) {
+            if let Ok(db) = crate::core::db::Database::open_worker(&resolved.to_string_lossy()) {
                 if let Ok(Some(existing)) = db.get_by_hash(job.content_hash) {
                     let mut rd = RichData::from_json(&existing.rich_data);
                     if rd.qr_text.is_none() {
@@ -499,7 +539,7 @@ fn run_ocr_analysis(job: &AnalysisJob, needs_refresh: &AtomicBool) {
     match engine.recognize(path) {
         Ok(text) if !text.trim().is_empty() => {
             let resolved = crate::core::paths::resolve_db_path(&job.db_path);
-            if let Ok(db) = crate::core::db::Database::open(&resolved.to_string_lossy()) {
+            if let Ok(db) = crate::core::db::Database::open_worker(&resolved.to_string_lossy()) {
                 if let Ok(Some(existing)) = db.get_by_hash(job.content_hash) {
                     let mut rd = RichData::from_json(&existing.rich_data);
                     if rd.ocr_text.is_none() {
@@ -519,7 +559,7 @@ fn run_ocr_analysis(job: &AnalysisJob, needs_refresh: &AtomicBool) {
 /// Full extraction and URL validation are deferred until the user clicks.
 fn run_link_analysis(job: &AnalysisJob, needs_refresh: &AtomicBool) {
     let path = crate::core::paths::resolve_db_path(&job.db_path);
-    let Ok(db) = crate::core::db::Database::open(&path.to_string_lossy()) else {
+    let Ok(db) = crate::core::db::Database::open_worker(&path.to_string_lossy()) else {
         return;
     };
     let Ok(Some(item)) = db.get_by_hash(job.content_hash) else {

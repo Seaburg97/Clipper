@@ -1,9 +1,24 @@
 //! --- System tray - platform implementation using tray-icon ---
 
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuEvent, MenuItem},
     Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
+
+static TRAY_EVENTS: std::sync::Mutex<std::collections::VecDeque<TrayIconEvent>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+static MENU_EVENTS: std::sync::Mutex<std::collections::VecDeque<MenuEvent>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+pub fn install_event_wake() {
+    TrayIconEvent::set_event_handler(Some(|event| {
+        TRAY_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push_back(event);
+        crate::services::poll_loop::wake();
+    }));
+    MenuEvent::set_event_handler(Some(|event| {
+        MENU_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push_back(event);
+        crate::services::poll_loop::wake();
+    }));
+}
 
 /// Tray action events
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -12,10 +27,88 @@ pub enum TrayAction {
     OpenSettings,
     Restart,
     Quit,
-    CheckUpdate,
+    BallHelp,
 }
 
 use crate::core::i18n_keys::I18nKey;
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct SharedPopup {
+    handle: isize,
+    commands: [u32; 4],
+}
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static SHARED_MENU: std::cell::Cell<Option<SharedPopup>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "windows")]
+static SHARED_ACTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Called from a posted native window message, outside GPUI entity updates.
+#[cfg(target_os = "windows")]
+pub fn show_shared_menu(hwnd: isize, show_help: bool) {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
+    if let Some(menu) = SHARED_MENU.with(|menu| menu.get()) {
+        // Handle and command IDs were cached during creation. Do not borrow
+        // muda across TrackPopupMenu's nested loop: another right click (even
+        // on the tray itself) must not collide with a RefCell mutable borrow.
+        let mut handle = menu.handle as _;
+        const HELP_ID: usize = 0x7fff_fff0;
+        unsafe {
+            // Own a separate popup for the ball; never mutate muda's live menu.
+            if show_help {
+                handle = CreatePopupMenu();
+                if handle.is_null() {
+                    return;
+                }
+                for (command, label) in menu.commands.iter().skip(1).zip([
+                    I18nKey::TraySettings.text(),
+                    I18nKey::TrayRestart.text(),
+                    I18nKey::TrayQuit.text(),
+                ]) {
+                    let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                    AppendMenuW(handle, MF_STRING, *command as usize, label.as_ptr());
+                }
+                AppendMenuW(handle, MF_SEPARATOR, 0, std::ptr::null());
+                let label: Vec<u16> = "帮助\0".encode_utf16().collect();
+                AppendMenuW(handle, MF_STRING, HELP_ID, label.as_ptr());
+            }
+            let mut point: POINT = std::mem::zeroed();
+            if GetCursorPos(&mut point) == 0 {
+                if show_help {
+                    DestroyMenu(handle);
+                }
+                return;
+            }
+            SetForegroundWindow(hwnd as _);
+            let selected = TrackPopupMenuEx(
+                handle,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                hwnd as _,
+                std::ptr::null(),
+            );
+            if selected != 0 {
+                if show_help && selected as usize == HELP_ID {
+                    SHARED_ACTION.store(5, std::sync::atomic::Ordering::Release);
+                    crate::services::poll_loop::wake();
+                } else if let Some(index) = menu.commands.iter().position(|&id| id == selected as u32)
+                {
+                    SHARED_ACTION.store(index as u8 + 1, std::sync::atomic::Ordering::Release);
+                    crate::services::poll_loop::wake();
+                }
+            }
+            if show_help {
+                DestroyMenu(handle);
+            }
+            PostMessageW(hwnd as _, WM_NULL, 0, 0);
+        }
+    }
+}
 
 /// System tray manager
 pub struct TrayManager {
@@ -24,14 +117,7 @@ pub struct TrayManager {
     /// Keep menu item objects alive — dropping them may invalidate
     /// internal muda references and cause menu text to disappear.
     #[allow(dead_code)]
-    _version_item: MenuItem,
-    #[allow(dead_code)]
-    _check_update_item: MenuItem,
-    #[allow(dead_code)]
-    _sep: PredefinedMenuItem,
-    #[allow(dead_code)]
     _items: [MenuItem; 4],
-    check_update_id: tray_icon::menu::MenuId,
     show_id: tray_icon::menu::MenuId,
     settings_id: tray_icon::menu::MenuId,
     restart_id: tray_icon::menu::MenuId,
@@ -39,21 +125,15 @@ pub struct TrayManager {
 }
 
 impl TrayManager {
+    pub fn set_visible(&self, visible: bool) {
+        if let Err(error) = self.tray.set_visible(visible) {
+            log::warn!("tray visibility: {error}");
+        }
+    }
     pub fn new() -> Self {
         let icon = create_icon();
 
         let menu = Menu::new();
-
-        // --- Version label (disabled, gray) ---
-        let version_text = format!("Clippi v{}", env!("CARGO_PKG_VERSION"));
-        let version_item = MenuItem::new(&version_text, false, None);
-
-        // --- Separator between version and functional items ---
-        let sep = PredefinedMenuItem::separator();
-
-        // Check for updates button
-        let check_update_item = MenuItem::new(I18nKey::TrayCheckUpdate.text(), true, None);
-        let check_update_id = check_update_item.id().clone();
 
         // --- Existing functional menu items ---
         let show_item = MenuItem::new(I18nKey::TrayShow.text(), true, None);
@@ -66,16 +146,18 @@ impl TrayManager {
         let restart_id = restart_item.id().clone();
         let quit_id = quit_item.id().clone();
 
-        menu.append_items(&[
-            &version_item,
-            &sep,
-            &check_update_item,
-            &show_item,
-            &settings_item,
-            &restart_item,
-            &quit_item,
-        ])
-        .unwrap();
+        menu.append_items(&[&show_item, &settings_item, &restart_item, &quit_item])
+            .unwrap();
+
+        #[cfg(target_os = "windows")]
+        {
+            use tray_icon::menu::ContextMenu;
+            let handle = menu.hpopupmenu();
+            let commands = [0, 1, 2, 3].map(|index| unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetMenuItemID(handle as _, index)
+            });
+            SHARED_MENU.with(|shared| shared.set(Some(SharedPopup { handle, commands })));
+        }
 
         let tray = TrayIconBuilder::new()
             .with_icon(icon)
@@ -86,11 +168,7 @@ impl TrayManager {
 
         Self {
             tray,
-            _version_item: version_item,
-            _check_update_item: check_update_item,
-            _sep: sep,
             _items: [show_item, settings_item, restart_item, quit_item],
-            check_update_id,
             show_id,
             settings_id,
             restart_id,
@@ -100,15 +178,24 @@ impl TrayManager {
 
     /// Poll for tray events - call this from main thread
     pub fn poll(&self) -> Option<TrayAction> {
+        #[cfg(target_os = "windows")]
+        match SHARED_ACTION.swap(0, std::sync::atomic::Ordering::AcqRel) {
+            1 => return Some(TrayAction::Show),
+            2 => return Some(TrayAction::OpenSettings),
+            3 => return Some(TrayAction::Restart),
+            4 => return Some(TrayAction::Quit),
+            5 => return Some(TrayAction::BallHelp),
+            _ => {}
+        }
         // --- Check double-click ---
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+        while let Some(event) = TRAY_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
             if let TrayIconEvent::DoubleClick { .. } = event {
                 return Some(TrayAction::Show);
             }
         }
 
         // --- Check menu events ---
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
+        while let Some(event) = MENU_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
             if event.id == self.show_id {
                 return Some(TrayAction::Show);
             }
@@ -121,34 +208,9 @@ impl TrayManager {
             if event.id == self.quit_id {
                 return Some(TrayAction::Quit);
             }
-            if event.id == self.check_update_id {
-                return Some(TrayAction::CheckUpdate);
-            }
         }
 
         None
-    }
-
-    /// Toggle the red-dot indicator on the version label when an update is available.
-    pub fn set_update_available(&mut self, available: bool) {
-        let base = format!("Clippi v{}", env!("CARGO_PKG_VERSION"));
-        let text = if available {
-            format!("\u{25cf}  {}", base) // ● (U+25CF) + space
-        } else {
-            base
-        };
-        self._version_item.set_text(&text);
-    }
-
-    /// Update all menu item texts when language changes.
-    /// muda supports live text updates — no tray recreation needed.
-    pub fn update_language(&mut self) {
-        self._check_update_item
-            .set_text(I18nKey::TrayCheckUpdate.text());
-        self._items[0].set_text(I18nKey::TrayShow.text());
-        self._items[1].set_text(I18nKey::TraySettings.text());
-        self._items[2].set_text(I18nKey::TrayRestart.text());
-        self._items[3].set_text(I18nKey::TrayQuit.text());
     }
 }
 

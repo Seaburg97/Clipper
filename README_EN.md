@@ -21,6 +21,8 @@
   <a href="README.md">中文</a> · <strong>English</strong>
 </div>
 
+> **Maintenance note:** This project was primarily developed with assistance from AI. I currently do not have the time or energy to maintain it. Developers interested in taking over, fixing issues, and continuing the project are welcome; please review the code and build artifacts yourself before use.
+
 ![Clippi interface](docs/images/UI.png)
 
 ## Features
@@ -29,7 +31,7 @@
 - **Quick paste**: summon Clippi with a global hotkey; the quick window preserves your typing focus. Hold Alt to see and use switching shortcuts.
 - **Content recognition**: extract text with image OCR and recognize QR codes.
 - **Cross-device sync**: sync text entries and tags through OneDrive, iCloud folders, or WebDAV, with multiple backends supported.
-- **Everyday tools**: an entry editor, emoji and symbol panel, and file transfer station.
+- **Everyday tools**: an entry editor, emoji and symbol panel, and a local file/folder card library that needs no storage backend.
 - **Appearance & privacy**: light/dark themes, custom fonts and accent colors, masked previews, and local backup and restore.
 
 ## Download & use

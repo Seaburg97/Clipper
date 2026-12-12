@@ -28,6 +28,7 @@ impl DataOperationState {
         {
             return None;
         }
+        crate::services::poll_loop::wake();
         Some(DataOperationGuard {
             _lease: Arc::new(DataOperationLease(self.0.clone())),
         })
@@ -46,6 +47,7 @@ struct DataOperationLease(Arc<AtomicBool>);
 impl Drop for DataOperationLease {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+        crate::services::poll_loop::wake();
     }
 }
 

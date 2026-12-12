@@ -110,6 +110,12 @@ pub fn get_monitor_work_area(x: i32, y: i32) -> Option<MonitorRect> {
     }
 }
 
+pub fn get_work_area_logical_size(x: i32, y: i32) -> Option<(f32, f32)> {
+    let area = get_monitor_work_area(x, y)?;
+    let scale = get_scale_factor(x, y).max(0.01);
+    Some((area.width as f32 / scale, area.height as f32 / scale))
+}
+
 #[cfg(target_os = "macos")]
 pub fn get_monitor_work_area(x: i32, y: i32) -> Option<MonitorRect> {
     let mtm = objc2::MainThreadMarker::new()?;
@@ -435,6 +441,36 @@ pub fn enumerate_monitors() -> Option<MonitorSnapshot> {
         return None;
     }
     Some(normalize_snapshot(monitors))
+}
+
+/// Snapshot monitor bounds together with each monitor's effective DPI.
+/// Window DPI changes caused by moving a window do not change this value;
+/// changing Windows display scaling does.
+#[cfg(target_os = "windows")]
+pub fn display_metrics_snapshot() -> Option<Vec<(MonitorRect, u32, u32)>> {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let snapshot = enumerate_monitors()?;
+    snapshot
+        .monitors
+        .into_iter()
+        .map(|monitor| unsafe {
+            let center = windows_sys::Win32::Foundation::POINT {
+                x: monitor.rect.x + monitor.rect.width / 2,
+                y: monitor.rect.y + monitor.rect.height / 2,
+            };
+            let hmonitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+            if hmonitor.is_null() {
+                return None;
+            }
+            let mut dpi_x = 96;
+            let mut dpi_y = 96;
+            if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 {
+                return None;
+            }
+            Some((monitor.rect, dpi_x, dpi_y))
+        })
+        .collect()
 }
 
 /// `MONITORENUMPROC` callback: query one monitor via `GetMonitorInfoW` and

@@ -22,6 +22,8 @@ use std::error::Error;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -165,6 +167,11 @@ impl Default for ClipboardShared {
     }
 }
 
+static CONTINUOUS_CAPTURE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn set_continuous_capture(active: bool) -> bool {
+    CONTINUOUS_CAPTURE.swap(active, Ordering::SeqCst)
+}
+
 /// Result of clipboard content detection on the listener thread.
 pub(crate) enum DetectionResult {
     /// A complete, ready-to-persist item (files, text, links, paths, colors, ...).
@@ -178,6 +185,8 @@ pub(crate) enum DetectionResult {
 
 /// Raw image captured on the listener thread, handed to the persistence worker.
 pub(crate) struct CapturedImage {
+    captured_at: chrono::DateTime<Utc>,
+    continuous: bool,
     raw: RawClipboardImage,
     width: u32,
     height: u32,
@@ -254,6 +263,20 @@ fn detect_clipboard_content(
     }
 
     DetectionResult::None
+}
+
+pub(crate) fn capture_favorite() -> Result<ClipboardItem, String> {
+    let source = source::get_clipboard_owner_info();
+    let detected =
+        with_clipboard_context(|context| detect_clipboard_content(context, &source, true, true))
+            .ok_or("无法读取剪贴板")?;
+    match detected {
+        DetectionResult::Item(item) => Ok(*item),
+        DetectionResult::Image(image) => {
+            persist_image(&image, &images_dir()).ok_or_else(|| "图片保存失败".into())
+        }
+        DetectionResult::None => Err("剪贴板没有可收藏的内容".into()),
+    }
 }
 
 /// --- File list detection (CF_HDROP on Windows, NSFilenames on macOS) ---
@@ -477,15 +500,32 @@ impl ImagePersistWorker {
                 continue;
             };
             let img_dir = images_dir();
+            let started = Instant::now();
+            let raw_bytes = job.captured.raw.len();
+            let width = job.captured.width;
+            let height = job.captured.height;
+            crate::platform::util::log_process_memory("image_persist.before");
             let result = persist_image(&job.captured, &img_dir);
+            log::info!(
+                "clipboard image_persist ms={} raw_bytes={} dimensions={}x{} saved={} file_bytes={}",
+                started.elapsed().as_millis(),
+                raw_bytes,
+                width,
+                height,
+                result.is_some(),
+                result.as_ref().and_then(|item| std::fs::metadata(&item.image_path).ok()).map_or(0, |meta| meta.len()),
+            );
+            crate::platform::util::log_process_memory("image_persist.after");
             // Publish completion under the same pair of locks used by
             // poll_state(), so a snapshot cannot contain both placeholder and
             // ready item (or neither of them).
             let mut placeholders = job.pending_images.lock().unwrap_or_else(|e| e.into_inner());
             let mut ready = job.pending.lock().unwrap_or_else(|e| e.into_inner());
             placeholders.retain(|p| p.raw_hash != job.captured.raw_hash);
+            crate::services::poll_loop::wake();
             if let Some(item) = result {
                 ready.push(item);
+                crate::services::poll_loop::wake();
             }
         });
         Self { queue }
@@ -499,16 +539,17 @@ impl ImagePersistWorker {
     ) {
         let (lock, condvar) = &*self.queue;
         let mut jobs = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = jobs
-            .iter_mut()
-            .find(|job| job.captured.raw_hash == captured.raw_hash)
-        {
-            existing.captured = captured;
-            existing.pending = pending;
-            existing.pending_images = pending_images;
-            return;
+        if !captured.continuous {
+            if let Some(existing) = jobs
+                .iter_mut()
+                .find(|job| job.captured.raw_hash == captured.raw_hash)
+            {
+                existing.captured = captured;
+                existing.pending = pending;
+                existing.pending_images = pending_images;
+                return;
+            }
         }
-
         let incoming_bytes = captured.raw.len();
         let mut queued_bytes = jobs.iter().map(|job| job.captured.raw.len()).sum::<usize>();
         let mut dropped = Vec::new();
@@ -837,7 +878,7 @@ fn persist_image(captured: &CapturedImage, img_dir: &std::path::Path) -> Option<
 
     if let Ok(existing) = image::open(&file_path) {
         if existing.width() == captured.width && existing.height() == captured.height {
-            write_thumbnail(&existing, img_dir, captured.raw_hash);
+            if !captured.continuous { write_thumbnail(&existing, img_dir, captured.raw_hash); }
             return build_ready_image_item(captured, &file_path_str);
         }
         log::warn!(
@@ -921,7 +962,7 @@ fn persist_image(captured: &CapturedImage, img_dir: &std::path::Path) -> Option<
         return None;
     }
 
-    write_thumbnail(&decoded, img_dir, captured.raw_hash);
+    if !captured.continuous { write_thumbnail(&decoded, img_dir, captured.raw_hash); }
     build_ready_image_item(captured, &file_path_str)
 }
 
@@ -937,6 +978,8 @@ fn build_ready_image_item(captured: &CapturedImage, file_path: &str) -> Option<C
         captured.height,
         captured.source.as_ref(),
     );
+    item.created_at = captured.captured_at;
+    item.updated_at = captured.captured_at;
     item.existence_observed_at = Utc::now().to_rfc3339();
     Some(item)
 }
@@ -945,12 +988,16 @@ fn detect_image(
     ctx: &ClipboardContext,
     source_info: &Option<SourceAppInfo>,
 ) -> Option<CapturedImage> {
+    let captured_at = Utc::now();
+    let continuous = CONTINUOUS_CAPTURE.load(Ordering::SeqCst);
     if !clipboard_has_image(ctx) {
         return None;
     }
     let (raw, width, height) = read_clipboard_image_png(ctx)?;
     let raw_hash = hash_raw_image(&raw);
     Some(CapturedImage {
+        captured_at,
+        continuous,
         raw,
         width,
         height,
@@ -1341,6 +1388,7 @@ fn write_thumbnail(img: &image::DynamicImage, img_dir: &std::path::Path, hash: u
             }
         }
         THUMBNAIL_READY.store(true, Ordering::SeqCst);
+        crate::services::poll_loop::wake();
     } else {
         let _ = std::fs::remove_file(&tmp_path);
     }
@@ -1421,11 +1469,56 @@ fn current_clipboard_seq() -> u32 {
 static INTERNAL_CLIPBOARD_SEQUENCE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(target_os = "windows")]
+static INTERNAL_CLIPBOARD_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+const INTERNAL_CLIPBOARD_FORMAT: &str = "Clippi.InternalClipboardWrite";
+
+#[cfg(target_os = "windows")]
+fn tag_internal_clipboard_write() -> Option<u32> {
+    static GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let sequence = current_clipboard_seq();
+    let _clipboard = clipboard_win::Clipboard::new_attempts(10).ok()?;
+    // Do not tag a newer copy made by another application while opening.
+    if current_clipboard_seq() != sequence { return None; }
+    let format = clipboard_win::register_format(INTERNAL_CLIPBOARD_FORMAT)?;
+    let token = (u64::from(std::process::id()) << 32)
+        | u64::from(GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1));
+    if clipboard_win::raw::set_without_clear(format.get(), &token.to_le_bytes()).is_ok() {
+        INTERNAL_CLIPBOARD_TOKEN.store(token, Ordering::SeqCst);
+        return Some(current_clipboard_seq());
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn matches_internal_token(expected: u64, bytes: &[u8], before: u32, after: u32) -> bool {
+    expected != 0 && before == after && bytes.starts_with(&expected.to_le_bytes())
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_contains_internal_write() -> bool {
+    let token = INTERNAL_CLIPBOARD_TOKEN.load(Ordering::SeqCst);
+    if token == 0 { return false; }
+    let Some(format) = clipboard_win::register_format(INTERNAL_CLIPBOARD_FORMAT) else { return false; };
+    if unsafe { windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(format.get()) } == 0 { return false; }
+    with_clipboard_context(|ctx| {
+        let before = current_clipboard_seq();
+        ctx.get_buffer(INTERNAL_CLIPBOARD_FORMAT).is_ok_and(|bytes|
+            matches_internal_token(token, &bytes, before, current_clipboard_seq()))
+    }).unwrap_or(false)
+}
+
 /// Mark the clipboard version produced by an internal write before releasing
 /// the listener. A later external version must still be captured.
 pub(crate) fn mark_internal_clipboard_write(skip_next: &AtomicBool) {
     #[cfg(target_os = "windows")]
-    INTERNAL_CLIPBOARD_SEQUENCE.store(u64::from(current_clipboard_seq()) + 1, Ordering::SeqCst);
+    {
+        let sequence = current_clipboard_seq();
+        let marked = tag_internal_clipboard_write().unwrap_or(sequence);
+        INTERNAL_CLIPBOARD_SEQUENCE.store(u64::from(marked) + 1, Ordering::SeqCst);
+    }
     skip_next.store(true, Ordering::SeqCst);
 }
 
@@ -1436,7 +1529,18 @@ fn is_internal_clipboard_sequence(marked: u64, current: u32) -> bool {
 
 #[cfg(test)]
 mod internal_sequence_tests {
-    use super::is_internal_clipboard_sequence;
+    use super::{is_internal_clipboard_sequence, matches_internal_token};
+
+    #[test]
+    fn internal_token_survives_format_updates_but_not_external_copy_or_read_races() {
+        let token = 1234u64;
+        assert!(matches_internal_token(token, &token.to_le_bytes(), 101, 101));
+        assert!(matches_internal_token(token, &token.to_le_bytes(), 105, 105));
+        assert!(!matches_internal_token(token, &[], 105, 105));
+        assert!(!matches_internal_token(token, &4321u64.to_le_bytes(), 105, 105));
+        assert!(!matches_internal_token(token, &token.to_le_bytes(), 105, 106));
+        assert!(!matches_internal_token(0, &0u64.to_le_bytes(), 105, 105));
+    }
 
     #[test]
     fn external_write_after_internal_write_is_not_suppressed() {
@@ -1533,7 +1637,13 @@ fn record_macos_pasteboard_failure(
 /// (delayed rendering, owner destruction, or rapid same-content re-copy).
 /// Returns `true` when the capture should be skipped; otherwise records the
 /// new state in `last_state` and returns `false`.
-fn suppress_duplicate_and_update(last_state: &Mutex<LastClipState>, hash: u64) -> bool {
+fn continuous_image_repeat(previous: &LastClipState, hash: u64, now: Instant) -> bool {
+    // One screenshot can publish several clipboard formats in quick succession.
+    // Suppress that burst, while allowing a later deliberate copy of the same image.
+    previous.hash == hash && now.saturating_duration_since(previous.time) < Duration::from_millis(500)
+}
+
+fn suppress_duplicate_and_update(last_state: &Mutex<LastClipState>, hash: u64, continuous_image: bool) -> bool {
     let now = Instant::now();
     let owner = current_clipboard_owner();
     let seq = current_clipboard_seq();
@@ -1548,12 +1658,13 @@ fn suppress_duplicate_and_update(last_state: &Mutex<LastClipState>, hash: u64) -
             && owner == guard.owner
             && seq.wrapping_sub(guard.seq) > 2
             && now.duration_since(guard.time).as_millis() < 2_000;
-        delayed_fill || owner_destroyed || rapid_same
+        if continuous_image { continuous_image_repeat(&guard, hash, now) }
+        else { delayed_fill || owner_destroyed || rapid_same }
     };
     #[cfg(not(target_os = "windows"))]
     let suppress = {
         let _ = (&guard.hash, &guard.owner, &guard.time, &guard.seq);
-        false
+        continuous_image && continuous_image_repeat(&guard, hash, now)
     };
 
     if !suppress {
@@ -1589,6 +1700,10 @@ impl ClipboardListener for PollingClipboardListener {
 
         #[cfg(target_os = "windows")]
         let (monitor_tx, monitor_rx) = std::sync::mpsc::sync_channel(1);
+        #[cfg(target_os = "windows")]
+        let last_observed_sequence = Arc::new(AtomicU32::new(current_clipboard_seq()));
+        #[cfg(target_os = "windows")]
+        let observed_sequence = last_observed_sequence.clone();
 
         // macOS: use NSPasteboard.changeCount for the same fast-path purpose.
         // --- changeCount increments on every pasteboard write, giving an efficient ---
@@ -1618,6 +1733,17 @@ impl ClipboardListener for PollingClipboardListener {
             // temporaries that only accumulate during long idle periods.
             // Early returns mirror the old `continue` (each already slept).
             let cycle = || {
+                // A monitor can deliver several notifications for one
+                // clipboard version (for example, when delayed formats are
+                // rendered). Reading and decoding those formats repeatedly
+                // creates large temporary buffers without changing history.
+                #[cfg(target_os = "windows")]
+                let sequence = current_clipboard_seq();
+                #[cfg(target_os = "windows")]
+                if observed_sequence.swap(sequence, Ordering::SeqCst) == sequence {
+                    return;
+                }
+
                 // --- Skip recording during batch paste to avoid redundant entries ---
                 if batch_pasting.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(50));
@@ -1652,6 +1778,12 @@ impl ClipboardListener for PollingClipboardListener {
                         return;
                     }
                 }
+
+                // Word can request synthesized/delayed formats after the first
+                // notification. The private token survives those reads, but a
+                // genuine external copy replaces the clipboard and removes it.
+                #[cfg(target_os = "windows")]
+                if clipboard_contains_internal_write() { return; }
 
                 // Defer processing a real clipboard change during startup.
                 let startup_done = startup_end
@@ -1695,8 +1827,12 @@ impl ClipboardListener for PollingClipboardListener {
 
                 // ── Capture source identity once (before opening clipboard) ──
                 #[cfg(target_os = "windows")]
-                let (sequence, owner) = (current_clipboard_seq(), current_clipboard_owner());
-                let source_info = source::get_clipboard_owner_info();
+                let owner = current_clipboard_owner();
+                let source_info = if CONTINUOUS_CAPTURE.load(Ordering::Acquire) {
+                    None
+                } else {
+                    source::get_clipboard_owner_info()
+                };
 
                 // ── Clone blacklist snapshot and release the read-lock ──
                 // The guard is dropped at the end of this statement so the
@@ -1736,6 +1872,10 @@ impl ClipboardListener for PollingClipboardListener {
                     )
                 };
                 #[cfg(target_os = "windows")]
+                let started = Instant::now();
+                #[cfg(target_os = "windows")]
+                crate::platform::util::log_process_memory("clipboard.capture.before");
+                #[cfg(target_os = "windows")]
                 let detection = if capture_allowed {
                     retry_windows_capture(
                         || match capture() {
@@ -1773,6 +1913,43 @@ impl ClipboardListener for PollingClipboardListener {
                 #[cfg(not(target_os = "windows"))]
                 let detection = capture();
 
+                #[cfg(target_os = "windows")]
+                {
+                    let (kind, text_bytes, rich_bytes, file_bytes, image_bytes, dimensions) =
+                        match &detection {
+                            DetectionResult::Item(item) => (
+                                item.content_type.as_str(),
+                                item.full_text.len(),
+                                item.rich_data.len(),
+                                item.file_data.len(),
+                                0,
+                                String::new(),
+                            ),
+                            DetectionResult::Image(image) => (
+                                "image",
+                                0,
+                                0,
+                                0,
+                                image.raw.len(),
+                                format!("{}x{}", image.width, image.height),
+                            ),
+                            DetectionResult::None => ("none", 0, 0, 0, 0, String::new()),
+                        };
+                    log::info!(
+                        "clipboard capture seq={} owner={:#x} kind={} detect_ms={} text_bytes={} rich_bytes={} file_bytes={} image_bytes={} dimensions={}",
+                        sequence,
+                        owner,
+                        kind,
+                        started.elapsed().as_millis(),
+                        text_bytes,
+                        rich_bytes,
+                        file_bytes,
+                        image_bytes,
+                        dimensions,
+                    );
+                    crate::platform::util::log_process_memory("clipboard.capture.after");
+                }
+
                 // `clearContents()` increments AppKit's change count before a
                 // writer necessarily supplies its representations. Commit the
                 // baseline after a readable result, or after bounded retries
@@ -1793,15 +1970,19 @@ impl ClipboardListener for PollingClipboardListener {
 
                 match detection {
                     DetectionResult::Item(item) => {
-                        if !suppress_duplicate_and_update(&last_state, item.content_hash) {
+                        if !suppress_duplicate_and_update(&last_state, item.content_hash, false)
+                            || CONTINUOUS_CAPTURE.load(Ordering::SeqCst)
+                        {
                             pending
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .push(*item);
+                            crate::services::poll_loop::wake();
                         }
                     }
                     DetectionResult::Image(captured) => {
-                        if !suppress_duplicate_and_update(&last_state, captured.raw_hash) {
+                        if !suppress_duplicate_and_update(&last_state, captured.raw_hash, captured.continuous)
+                        {
                             // 注册纯内存占位：UI 立即显示「处理中」，缩略图就绪后预览提前出现。
                             {
                                 let placeholder = PendingImageView {
@@ -1831,6 +2012,7 @@ impl ClipboardListener for PollingClipboardListener {
                                     views.push(placeholder);
                                 }
                             }
+                            crate::services::poll_loop::wake();
                             enqueue_image_persist(
                                 captured,
                                 pending.clone(),
@@ -2347,6 +2529,15 @@ mod image_capture_tests {
     use super::*;
 
     #[test]
+    fn continuous_image_notifications_are_coalesced_without_losing_later_copies() {
+        let now = Instant::now();
+        let previous = LastClipState { hash: 42, owner: 1, seq: 10, time: now };
+        assert!(continuous_image_repeat(&previous, 42, now + Duration::from_millis(100)));
+        assert!(!continuous_image_repeat(&previous, 43, now + Duration::from_millis(100)));
+        assert!(!continuous_image_repeat(&previous, 42, now + Duration::from_millis(500)));
+    }
+
+    #[test]
     fn parse_dib_dimensions_reads_bitmap_core_header() {
         // biSize = 12：BITMAPCOREHEADER，宽高是 u16，位于偏移 4 / 6。
         let mut data = vec![0u8; 12];
@@ -2489,6 +2680,8 @@ mod image_capture_tests {
         std::fs::write(&final_path, b"broken").unwrap();
 
         let captured = CapturedImage {
+            captured_at: Utc::now(),
+            continuous: false,
             raw,
             width: 2,
             height: 2,
@@ -2531,6 +2724,8 @@ mod image_capture_tests {
         let raw = RawClipboardImage::Tiff(tiff.into_inner());
         let hash = hash_raw_image(&raw);
         let captured = CapturedImage {
+            captured_at: Utc::now(),
+            continuous: false,
             raw,
             width: 3,
             height: 2,

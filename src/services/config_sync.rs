@@ -81,6 +81,7 @@ impl ConfigSyncService {
 
         let shared = self.state.clone();
         std::thread::spawn(move || {
+            let _wake = crate::services::poll_loop::WakeOnDrop;
             let result = do_upload(&settings, &*backend);
             if let Ok(mut state) = shared.lock() {
                 *state = State::Completed(result);
@@ -104,6 +105,7 @@ impl ConfigSyncService {
 
         let shared = self.state.clone();
         std::thread::spawn(move || {
+            let _wake = crate::services::poll_loop::WakeOnDrop;
             let result = do_download(&*backend);
             if let Ok(mut state) = shared.lock() {
                 *state = State::Completed(result);

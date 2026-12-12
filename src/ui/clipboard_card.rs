@@ -20,7 +20,6 @@ use gpui_component::input::{Input, InputState};
 use gpui_component::text::{TextView, TextViewStyle};
 
 use crate::core::color::detect_color;
-use crate::core::frontend::PANEL_OFFSET_X;
 use crate::core::html_text;
 use crate::core::i18n_keys::I18nKey;
 use crate::core::rtf_text;
@@ -29,8 +28,8 @@ use crate::core::transfer_types::{
     TRANSFER_STATUS_PINNED_UID, TRANSFER_STATUS_RETENTION_UID,
 };
 use crate::core::types::{
-    format_relative_time, parse_hex_color, url_domain, url_path, url_site_name, ClipboardItem,
-    ContentType, DisplayKind, FileData, FileInfo, HotkeyPasteFormat, RichData,
+    format_relative_time, url_domain, url_path, url_site_name, ClipboardItem, ContentType,
+    DisplayKind, FileData, FileInfo, HotkeyPasteFormat, RichData,
 };
 
 use super::components::sensitive_text::SensitiveText;
@@ -49,18 +48,9 @@ type CardActionHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 type CardWindowHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 type CardFormatHandler = Rc<dyn Fn(HotkeyPasteFormat, &mut Window, &mut App)>;
 
-const INFO_PILL_FONT_SIZE: f32 = 9.0;
-const INFO_PILL_GAP: f32 = 4.0;
-const INFO_PILL_BORDER_WIDTH: f32 = 1.0;
-const INFO_PILL_PADDING_X: f32 = 5.0;
-const HOTKEY_PILL_ICON_WIDTH: f32 = 9.0;
-const HOTKEY_PILL_ICON_GAP: f32 = 3.0;
-const TIME_PILL_PADDING_X: f32 = 7.0;
-const PANEL_BORDER_WIDTH: f32 = 1.0;
-const LIST_PADDING_X: f32 = 8.0;
-const CARD_PADDING_X: f32 = 10.0;
-const CARD_ICON_WIDTH: f32 = 36.0;
-const CARD_CONTENT_GAP: f32 = 10.0;
+const CARD_ICON_WIDTH: f32 = 36.;
+const CARD_CONTENT_GAP: f32 = 10.;
+const HOTKEY_PILL_ICON_GAP: f32 = 3.;
 const MAX_ICON_CACHE_JOBS: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -88,74 +78,11 @@ fn finish_icon_cache_job(key: &str) {
         .retain(|job| job != key);
 }
 
-fn info_pill_width(text: &str, padding_x: f32, window: &Window) -> f32 {
-    let text: SharedString = text.to_owned().into();
-    let run = window.text_style().to_run(text.len());
-    let line = window
-        .text_system()
-        .shape_line(text, px(INFO_PILL_FONT_SIZE), &[run], None);
-
-    f32::from(line.width).ceil() + padding_x * 2.0 + INFO_PILL_BORDER_WIDTH * 2.0
-}
-
-fn hotkey_pill_width(hotkey: &str, window: &Window) -> f32 {
-    info_pill_width(hotkey, INFO_PILL_PADDING_X, window)
-        + HOTKEY_PILL_ICON_WIDTH
-        + HOTKEY_PILL_ICON_GAP
-}
-
-fn info_row_width(pill_width_sum: f32, pill_count: usize) -> f32 {
-    pill_width_sum + INFO_PILL_GAP * pill_count.saturating_sub(1) as f32
-}
-
-fn visible_tag_count(
-    tag_widths: &[f32],
-    fixed_widths: &[f32],
-    available_width: f32,
-    mut overflow_width: impl FnMut(usize) -> f32,
-) -> usize {
-    let fixed_width_sum = fixed_widths.iter().sum::<f32>();
-    let all_tag_width_sum = tag_widths.iter().sum::<f32>();
-    let all_pill_count = fixed_widths.len() + tag_widths.len();
-
-    if info_row_width(fixed_width_sum + all_tag_width_sum, all_pill_count) <= available_width {
-        return tag_widths.len();
-    }
-
-    for visible_count in (0..tag_widths.len()).rev() {
-        let hidden_count = tag_widths.len() - visible_count;
-        let visible_width_sum = tag_widths[..visible_count].iter().sum::<f32>();
-        let pill_count = fixed_widths.len() + visible_count + 1;
-        let width = info_row_width(
-            fixed_width_sum + visible_width_sum + overflow_width(hidden_count),
-            pill_count,
-        );
-        if width <= available_width {
-            return visible_count;
-        }
-    }
-
-    0
-}
-
-/// Available width for the card's bottom info row, in *design* units so it can
-/// be compared against the design-unit pill widths from `info_pill_width`.
-/// The outer (window/sidebar) chrome does not zoom, so the real viewport slice
-/// is converted back to design units by dividing out the scale.
-fn info_row_available_width(window: &Window) -> f32 {
-    let card_width_real = f32::from(window.viewport_size().width)
-        - PANEL_OFFSET_X
-        - PANEL_BORDER_WIDTH * 2.0
-        - LIST_PADDING_X * 2.0;
-    let content_left = CARD_PADDING_X + CARD_ICON_WIDTH + CARD_CONTENT_GAP;
-    (card_width_real / scale() - content_left - CARD_PADDING_X).max(0.0)
-}
-
 #[cfg(test)]
 mod info_row_tests {
     use super::{
         estimate_card_height, file_name_segments, image_is_waiting_for_sync, remaining_days_ceil,
-        rich_preview, visible_tag_count, RichPreview,
+        rich_preview, RichPreview,
     };
     use crate::core::types::{ClipboardItem, ContentType, RichData};
     use gpui::rgb;
@@ -443,35 +370,6 @@ mod info_row_tests {
     }
 
     #[test]
-    fn shows_all_tags_when_they_fit() {
-        let tags = [30.0, 40.0];
-        let fixed = [50.0, 60.0];
-
-        assert_eq!(
-            visible_tag_count(&tags, &fixed, 192.0, |_| 24.0),
-            tags.len()
-        );
-    }
-
-    #[test]
-    fn reserves_space_for_the_hidden_tag_count() {
-        let tags = [30.0, 30.0, 30.0];
-        let fixed = [40.0, 50.0];
-        let visible = visible_tag_count(&tags, &fixed, 156.0, |_| 24.0);
-
-        assert_eq!(visible, 1);
-        assert_eq!(tags.len() - visible, 2);
-    }
-
-    #[test]
-    fn keeps_fixed_pills_and_count_when_no_custom_tag_fits() {
-        let tags = [30.0, 30.0];
-        let fixed = [40.0, 50.0];
-
-        assert_eq!(visible_tag_count(&tags, &fixed, 118.0, |_| 20.0), 0);
-    }
-
-    #[test]
     fn missing_managed_image_with_local_source_is_stale() {
         let image_path = crate::core::paths::images_dir().join("missing-local-image.png");
         let mut item =
@@ -671,12 +569,6 @@ fn foreign_path_label() -> String {
 fn has_qr_code(item: &ClipboardItem) -> bool {
     item.content_type == ContentType::Image
         && RichData::from_json(&item.rich_data).qr_text.is_some()
-}
-
-fn color_from_hex(hex: &str, fallback: Rgba) -> Rgba {
-    parse_hex_color(hex)
-        .map(|(r, g, b)| rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
-        .unwrap_or(fallback)
 }
 
 /// Split a filename into stem and extension using OS path parsing.
@@ -1587,7 +1479,7 @@ impl RenderOnce for ClipboardCard {
                 crate::services::file_status::cached_path_status(&item.image_path),
                 Some(crate::core::types::PathStatus::DefinitelyMissing)
             );
-        let tags = item.tags.clone();
+        let tags = item.transfer_badges.clone();
         let transfer_file_data = if content_type == ContentType::File || meta_type == "transfer" {
             FileData::from_json(&item.file_data)
         } else {
@@ -2001,7 +1893,7 @@ impl RenderOnce for ClipboardCard {
         // --- Right: content area ---
         let content = if recording_hotkey {
             // --- Inline hotkey recording UI ---
-            let record_text = I18nKey::LatestHotkeyRecording.text();
+            let record_text = I18nKey::HotkeyRecordingPrompt.text();
             let selected_format = normalized_hotkey_paste_format(&hotkey_paste_format, &item);
             let format_options = hotkey_paste_formats_for_item(&item);
             let format_handler = on_hotkey_format_change.clone();
@@ -2834,33 +2726,16 @@ impl RenderOnce for ClipboardCard {
         } else {
             (time_str, text_2)
         };
-        let display_tags: Vec<_> = if is_transfer {
-            tags.iter()
-                .filter(|tag| !is_transfer_status(&tag.uid))
-                .cloned()
-                .collect()
-        } else {
-            tags.clone()
-        };
-        let tag_widths = display_tags
-            .iter()
-            .map(|tag| info_pill_width(&tag.name, INFO_PILL_PADDING_X, window))
-            .collect::<Vec<_>>();
         let show_link_pill =
             detect_links && super::hover_toolbar::item_has_extractable_links(&item);
-        let mut fixed_widths = Vec::with_capacity(6);
-        if show_link_pill {
-            fixed_widths.push(18.);
-        }
+
         // Hotkey pill (if item has a custom hotkey)
         let hotkey_pill = if !item.custom_hotkey.is_empty() {
             Some(crate::platform::hotkey::hotkey_display(&item.custom_hotkey))
         } else {
             None
         };
-        if let Some(ref hk) = hotkey_pill {
-            fixed_widths.push(hotkey_pill_width(hk, window));
-        }
+
         // Transfer status pill (for transfer station items)
         let transfer_pill: Option<(String, TransferPillKind)> = if is_transfer {
             if transfer_is_downloading {
@@ -2882,29 +2757,6 @@ impl RenderOnce for ClipboardCard {
         } else {
             None
         };
-        if let Some((label, _)) = transfer_pill.as_ref() {
-            fixed_widths.push(info_pill_width(
-                label,
-                INFO_PILL_PADDING_X + 16., // extra space for icon
-                window,
-            ));
-        }
-        if source_is_uploading || source_is_uploaded {
-            fixed_widths.push(18.);
-        }
-        if let Some(label) = size_label.as_deref() {
-            fixed_widths.push(info_pill_width(label, INFO_PILL_PADDING_X, window));
-        }
-        fixed_widths.push(info_pill_width(&time_str, TIME_PILL_PADDING_X, window));
-        let visible_tag_count = visible_tag_count(
-            &tag_widths,
-            &fixed_widths,
-            info_row_available_width(window),
-            |hidden_count| {
-                info_pill_width(&format!("+{hidden_count}"), INFO_PILL_PADDING_X, window)
-            },
-        );
-        let hidden_tag_count = display_tags.len() - visible_tag_count;
 
         let bottom_info = div()
             .absolute()
@@ -2915,65 +2767,6 @@ impl RenderOnce for ClipboardCard {
             .flex_row()
             .gap(sc(4.))
             .items_center()
-            .when(hidden_tag_count > 0, |el| {
-                el.child(
-                    div()
-                        .h(sc(18.))
-                        .rounded(sc(9.))
-                        .bg(pill_bg)
-                        .shadow(vec![BoxShadow {
-                            color: if is_dark {
-                                rgba(0x00000066)
-                            } else {
-                                rgba(0x00000030)
-                            }
-                            .into(),
-                            offset: point(sc(0.), sc(1.)),
-                            blur_radius: sc(2.),
-                            spread_radius: sc(0.),
-                        }])
-                        .border(sc(1.))
-                        .border_color(pill_border)
-                        .px(sc(5.))
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(sc(9.))
-                                .text_color(text_2)
-                                .child(format!("+{hidden_tag_count}")),
-                        ),
-                )
-            })
-            .children(display_tags.iter().take(visible_tag_count).map(|tag| {
-                let tag_color = color_from_hex(&tag.color, text_2);
-                div()
-                    .h(sc(18.))
-                    .rounded(sc(9.))
-                    .bg(pill_bg)
-                    .shadow(vec![BoxShadow {
-                        color: if is_dark {
-                            rgba(0x00000066)
-                        } else {
-                            rgba(0x00000030)
-                        }
-                        .into(),
-                        offset: point(sc(0.), sc(1.)),
-                        blur_radius: sc(2.),
-                        spread_radius: sc(0.),
-                    }])
-                    .border(sc(1.))
-                    .border_color(tag_color)
-                    .px(sc(5.))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(sc(9.))
-                            .text_color(tag_color)
-                            .child(tag.name.clone()),
-                    )
-            }))
             .when(show_link_pill, |el| {
                 el.child(
                     div()

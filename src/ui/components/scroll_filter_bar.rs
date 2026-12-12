@@ -13,7 +13,7 @@ pub(crate) fn scroll_edges(scroll: &ScrollHandle) -> (bool, bool) {
     (offset < -0.5, -offset < limit - 0.5)
 }
 
-/// Fixed-width choices shared by the emoji categories and source app scrollers.
+/// Fixed-width choices for source app scrollers.
 pub(crate) fn scroll_filter_chip(
     id: impl Into<ElementId>,
     active: bool,

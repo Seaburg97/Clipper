@@ -1,0 +1,7 @@
+[build]
+target-dir = ".build-cache/cargo-target"
+
+[env]
+TEMP = { value = ".build-cache/tmp", relative = true, force = true }
+TMP = { value = ".build-cache/tmp", relative = true, force = true }
+GPUI_FXC_PATH = { value = ".build-cache/tools/fxc/fxc.exe", relative = true }

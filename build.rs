@@ -1,13 +1,11 @@
 fn main() {
-    // Ensure rebuilds when translation files change.
-    println!("cargo:rerun-if-changed=lang");
-
     // Re-run when anything that changes the build identity changes, so
     // `build=<sha>-dirty` and `built=<time>` in the startup log always describe
     // the binary that is actually running.
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/LOGO_notext.ico");
     for git_file in [".git/HEAD", ".git/index"] {
         if std::path::Path::new(git_file).exists() {
             println!("cargo:rerun-if-changed={git_file}");

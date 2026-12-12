@@ -42,8 +42,6 @@ pub struct BackendConfig {
     #[serde(default)]
     pub last_item_count: u32,
     #[serde(default)]
-    pub last_tag_count: u32,
-    #[serde(default)]
     pub sync_interval_secs: Option<u64>, // None = use global default
     // --- WebDAV fields ---
     #[serde(default)]
@@ -75,12 +73,21 @@ pub struct PasteShortcutEntry {
     pub shortcut: String,
 }
 
-/// One slot in the "latest 10" hotkey configuration (0 = most recent item).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LatestHotkeyEntry {
-    pub hotkey: String,
-    #[serde(default)]
-    pub paste_format: String, // serialized HotkeyPasteFormat, empty = Default
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FavoritesSort {
+    Time,
+    Name,
+    #[default]
+    #[serde(other)]
+    Manual,
+}
+
+pub const FAVORITES_MIN_WIDTH: f32 = 320.0;
+pub const FAVORITES_MIN_HEIGHT: f32 = 240.0;
+
+pub fn default_favorites_quicker_action_id() -> String {
+    "93561708-9a09-4ae3-9bc9-bfcb09c24c0a".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,17 +97,41 @@ pub struct AppSettings {
     pub theme_color: String,
     pub hotkey: String,
     #[serde(default)]
-    pub replace_system_win_v: bool,
+    pub priority_hotkeys: Vec<String>,
     #[serde(default = "default_quick_hotkey")]
     pub quick_hotkey: String,
     #[serde(default)]
     pub quick_hotkey_enabled: bool,
-    /// 「同步筛选状态」：快速粘贴窗口与主窗口共用标签、类型与收藏筛选。
-    ///
-    /// 关闭后快速窗口单独维护自己的筛选，即选中了哪些标签、类型以及是否只看收藏；
-    /// 类型栏配置、置顶标签等设置项两个窗口仍然共用。默认开启，与旧行为一致。
-    #[serde(default = "default_quick_sync_filters")]
-    pub quick_window_sync_filters: bool,
+    #[serde(default)]
+    pub file_station_hotkey: String,
+    #[serde(default = "default_continuous_paste_hotkey")]
+    pub continuous_paste_hotkey: String,
+    #[serde(default)]
+    pub favorites_width: f32, // fraction of the monitor work-area width
+    #[serde(default)]
+    pub favorites_height: f32, // fraction of the monitor work-area height
+    #[serde(default)]
+    pub favorites_pinned: bool,
+    #[serde(default = "default_favorites_quicker_action_id")]
+    pub favorites_quicker_action_id: String,
+    #[serde(default)]
+    pub favorites_sort: FavoritesSort,
+    #[serde(default)]
+    pub favorites_order: Vec<String>,
+    #[serde(default)]
+    pub file_station_ball: bool,
+    #[serde(default = "default_ball_coordinate")]
+    pub file_station_ball_x: i32,
+    #[serde(default = "default_ball_coordinate")]
+    pub file_station_ball_y: i32,
+    #[serde(default = "default_ball_size")]
+    pub file_station_ball_size: f32,
+    #[serde(default)]
+    pub file_station_width: f32, // fraction of the monitor work-area width
+    #[serde(default)]
+    pub file_station_height: f32, // fraction of the monitor work-area height
+    #[serde(default)]
+    pub file_station_position: Option<(i32, i32)>,
     /// 「快捷粘贴纯文本」全局热键：空 = 禁用（不注册、不占用、触发无效），
     /// 非空 = 注册并生效（spec §2）。TOML 标量，旧配置缺失时按空值加载。
     #[serde(default)]
@@ -139,11 +170,13 @@ pub struct AppSettings {
     #[serde(default)]
     pub copy_as_plain_text: bool, // copy as plain text: strip formatting tags when enabled
     #[serde(default)]
+    pub remove_blank_lines: bool,
+    #[serde(default)]
     pub show_original_on_hover: bool, // show original content on hover when a note is set
     #[serde(default)]
-    pub saved_window_width: f32, // user-adjusted window width (0=use default)
+    pub saved_window_width: f32, // fraction of the monitor work-area width; 0=default
     #[serde(default)]
-    pub saved_window_height: f32, // user-adjusted window height (0=use default)
+    pub saved_window_height: f32, // fraction of the monitor work-area height; 0=default
     /// Local geometry version: 0 includes the old 36px inline tag margin.
     #[serde(default)]
     pub window_geometry_version: u8,
@@ -163,6 +196,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub sync_auto_enabled: bool, // auto-sync toggle (dirty flag + interval)
     #[serde(default)]
+    pub sync_on_startup: bool,
+    #[serde(default)]
     pub saved_enabled_backend_ids: Vec<String>, // remember state before master off
     #[serde(default)]
     pub sync_favorites_only: bool, // only sync favorited items
@@ -173,17 +208,9 @@ pub struct AppSettings {
     #[serde(default)]
     pub transfer_station_enabled: bool, // transfer station feature gate
     #[serde(default)]
-    pub emoji_panel_enabled: bool,
-    #[serde(default)]
     pub source_app_filter_enabled: bool,
     #[serde(default)]
     pub reset_source_filter_on_show: bool,
-    #[serde(default)]
-    pub recent_emojis: Vec<String>,
-    #[serde(default)]
-    pub recent_kaomojis: Vec<String>,
-    #[serde(default)]
-    pub recent_symbols: Vec<String>,
     #[serde(default)]
     pub transfer_backend_id: String, // explicitly selected backend for transfer station
     #[serde(default = "default_transfer_retention_days")]
@@ -202,14 +229,8 @@ pub struct AppSettings {
     pub record_files: bool,
     #[serde(default = "default_privacy_types")]
     pub privacy_protection_types: Vec<String>,
-    #[serde(default)]
-    pub language: String, // "zh_CN" or "en", empty = follow system
-    #[serde(default)]
-    pub pinned_tag_ids: Vec<i64>, // tag IDs pinned to sidebar
     /// Local display order shared by tag panels and the sidebar. Stable UIDs
     /// avoid assigning a saved position to a different tag after a DB switch.
-    #[serde(default)]
-    pub tag_order: Vec<String>,
     #[serde(default = "default_ocr_enabled")]
     pub ocr_enabled: bool, // image OCR auto-detection toggle
     #[serde(default)]
@@ -220,6 +241,8 @@ pub struct AppSettings {
     pub qr_enabled: bool, // image QR auto-detection toggle
     #[serde(default)]
     pub hide_taskbar_icon: bool, // hide taskbar icon on Windows, Dock icon on macOS
+    #[serde(default)]
+    pub hide_tray_icon: bool,
     #[serde(default)]
     pub block_system_window_behaviors: bool, // block system window behaviors (double-click maximize, Aero Snap)
     #[serde(default)]
@@ -232,19 +255,6 @@ pub struct AppSettings {
     pub type_filter_config: Vec<TypeFilterEntry>, // custom type filter visibility & order
     #[serde(default)]
     pub paste_shortcuts: Vec<PasteShortcutEntry>,
-    #[serde(default = "default_latest_hotkeys")]
-    pub latest_hotkeys: Vec<LatestHotkeyEntry>,
-    #[serde(default = "default_auto_check_updates")]
-    pub auto_check_updates: bool,
-    #[serde(default)]
-    pub update_last_check_at: String,
-    /// Update channel: "auto" (query the official mirror and GitHub, then use
-    /// the newest version either can serve) | "oss" | "github".
-    /// Advanced override only — not exposed in the settings UI and defaults to
-    /// "auto". Local-only on purpose: network conditions differ per device, so
-    /// this is intentionally not part of `PortableSettingsV1`.
-    #[serde(default = "default_update_channel")]
-    pub update_channel: String,
     #[serde(default = "default_auto_fetch_url_title")]
     pub auto_fetch_url_title: bool, // auto-fetch page title for link items
     #[serde(default = "default_copy_sound_enabled")]
@@ -271,14 +281,22 @@ pub struct AppSettings {
     pub paste_click_mode: String, // main-window paste gesture: "double_click" | "single_click"
     #[serde(default)]
     pub edit_auto_save: bool,
-    /// 「Alt 快捷切换」：按住 Alt 浮出快捷键提示（收藏按钮 D、类型标签 1~9），
-    /// 并允许 Alt+D / Alt+1~9 直接切换收藏与标签页。默认开启，旧配置缺失该项时保持原行为。
-    #[serde(default = "default_alt_shortcuts_enabled")]
-    pub alt_shortcuts_enabled: bool,
+}
+
+fn default_continuous_paste_hotkey() -> String {
+    "Alt+Backquote".into()
 }
 
 fn default_image_alt_mode() -> String {
     "bitmap".to_string()
+}
+
+fn default_ball_coordinate() -> i32 {
+    -1
+}
+
+fn default_ball_size() -> f32 {
+    76.0
 }
 
 fn default_paste_click_mode() -> String {
@@ -309,14 +327,6 @@ fn default_transfer_retention_days() -> u32 {
     3
 }
 
-fn default_auto_check_updates() -> bool {
-    true
-}
-
-fn default_update_channel() -> String {
-    "auto".to_string()
-}
-
 fn default_auto_fetch_url_title() -> bool {
     true
 }
@@ -326,34 +336,15 @@ fn default_copy_sound_enabled() -> bool {
 }
 
 fn default_copy_sound_file() -> String {
-    "copy_penclick.wav".to_string()
-}
-
-fn default_latest_hotkeys() -> Vec<LatestHotkeyEntry> {
-    (0..10)
-        .map(|_| LatestHotkeyEntry {
-            hotkey: String::new(),
-            paste_format: String::new(),
-        })
-        .collect()
+    crate::services::copy_sound::DEFAULT_SOUND.to_string()
 }
 
 fn default_confirm_delete() -> bool {
     true
 }
 
-/// 快速窗口默认与主窗口共用筛选状态，与引入该开关之前的行为一致。
-fn default_quick_sync_filters() -> bool {
-    true
-}
-
-/// Alt 快捷切换默认开启，与引入该开关之前的行为一致。
-fn default_alt_shortcuts_enabled() -> bool {
-    true
-}
-
 fn default_quick_hotkey() -> String {
-    "Alt+C".to_string()
+    "Alt+Shift+F11".to_string()
 }
 
 fn default_font_size_level() -> String {
@@ -366,10 +357,24 @@ impl Default for AppSettings {
             theme: "system".to_string(),
             theme_color: default_theme_color(),
             hotkey: "Alt+V".to_string(),
-            replace_system_win_v: false,
+            priority_hotkeys: Vec::new(),
             quick_hotkey: default_quick_hotkey(),
             quick_hotkey_enabled: false,
-            quick_window_sync_filters: default_quick_sync_filters(),
+            file_station_hotkey: String::new(),
+            continuous_paste_hotkey: default_continuous_paste_hotkey(),
+            favorites_width: 0.0,
+            favorites_height: 0.0,
+            favorites_pinned: false,
+            favorites_quicker_action_id: default_favorites_quicker_action_id(),
+            favorites_sort: FavoritesSort::Manual,
+            favorites_order: Vec::new(),
+            file_station_ball: false,
+            file_station_ball_x: -1,
+            file_station_ball_y: -1,
+            file_station_ball_size: default_ball_size(),
+            file_station_width: 0.0,
+            file_station_height: 0.0,
+            file_station_position: None,
             paste_plain_hotkey: String::new(),
             auto_start: false,
             auto_hide: true,
@@ -387,6 +392,7 @@ impl Default for AppSettings {
             show_source_app: false,
             auto_scroll_to_top: false,
             copy_as_plain_text: false,
+            remove_blank_lines: false,
             show_original_on_hover: false,
             saved_window_width: 0.0,
             saved_window_height: 0.0,
@@ -398,17 +404,14 @@ impl Default for AppSettings {
             sync_interval_secs: 60,
             sync_backends: Vec::new(),
             sync_auto_enabled: false,
+            sync_on_startup: false,
             saved_enabled_backend_ids: Vec::new(),
             sync_favorites_only: true,
             sync_include_images: false,
             sync_compress_images: false,
             transfer_station_enabled: false,
-            emoji_panel_enabled: false,
             source_app_filter_enabled: false,
             reset_source_filter_on_show: false,
-            recent_emojis: Vec::new(),
-            recent_kaomojis: Vec::new(),
-            recent_symbols: Vec::new(),
             transfer_backend_id: String::new(),
             transfer_retention_days: 3,
             max_items: 0,
@@ -418,24 +421,18 @@ impl Default for AppSettings {
             record_images: true,
             record_files: true,
             privacy_protection_types: default_privacy_types(),
-            language: String::new(),
-            pinned_tag_ids: Vec::new(),
-            tag_order: Vec::new(),
             ocr_enabled: false,
             qr_enabled: true,
             auto_detect_links: false,
             delete_source_after_link_extraction: false,
             hide_taskbar_icon: false,
+            hide_tray_icon: false,
             block_system_window_behaviors: false,
             auto_focus_search: false,
             clear_search_on_show: false,
             confirm_delete: true,
             type_filter_config: Vec::new(),
             paste_shortcuts: Vec::new(),
-            latest_hotkeys: default_latest_hotkeys(),
-            auto_check_updates: true,
-            update_last_check_at: String::new(),
-            update_channel: default_update_channel(),
             auto_fetch_url_title: true,
             copy_sound_enabled: true,
             copy_sound_file: default_copy_sound_file(),
@@ -449,7 +446,6 @@ impl Default for AppSettings {
             image_alt_mode: default_image_alt_mode(),
             paste_click_mode: default_paste_click_mode(),
             edit_auto_save: false,
-            alt_shortcuts_enabled: true,
         }
     }
 }
@@ -457,6 +453,15 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn show_source_app_filter(&self) -> bool {
         self.show_source_app && self.source_app_filter_enabled
+    }
+
+    pub fn move_hotkey_priority(&mut self, previous: &str, next: &str) {
+        if self.priority_hotkeys.iter().any(|entry| entry == previous) {
+            self.priority_hotkeys.retain(|entry| entry != previous);
+            if !next.is_empty() && !self.priority_hotkeys.iter().any(|entry| entry == next) {
+                self.priority_hotkeys.push(next.to_string());
+            }
+        }
     }
 
     pub fn load() -> Self {
@@ -490,6 +495,11 @@ impl AppSettings {
             );
             settings.migrate_window_geometry(scale);
         }
+        if settings.migrate_window_size_ratios() {
+            if let Err(error) = settings.save_result() {
+                log::warn!("Failed to save migrated window size ratios: {error}");
+            }
+        }
         // --- Migrate old flat sync fields → BackendConfig list ---
         settings.migrate_sync_fields();
         // --- Migrate old single WebDAV URL configs to split form fields ---
@@ -517,6 +527,39 @@ impl AppSettings {
         self.window_geometry_version = 1;
     }
 
+    fn migrate_window_size_ratios(&mut self) -> bool {
+        let cursor = crate::platform::monitor::get_cursor_pos().unwrap_or((0, 0));
+        let main_anchor = if (self.saved_window_x, self.saved_window_y) != (-1, -1) {
+            (self.saved_window_x, self.saved_window_y)
+        } else {
+            cursor
+        };
+        let station_anchor = self.file_station_position.unwrap_or(cursor);
+        let main_area = crate::platform::monitor::get_work_area_logical_size(
+            main_anchor.0,
+            main_anchor.1,
+        );
+        let favorites_area = crate::platform::monitor::get_work_area_logical_size(cursor.0, cursor.1);
+        let station_area = crate::platform::monitor::get_work_area_logical_size(
+            station_anchor.0,
+            station_anchor.1,
+        );
+        let mut changed = false;
+        let mut migrate = |value: &mut f32, extent: Option<f32>| {
+            if let Some(ratio) = crate::core::frontend::migrate_legacy_size_ratio(*value, extent) {
+                *value = ratio;
+                changed = true;
+            }
+        };
+        migrate(&mut self.saved_window_width, main_area.map(|size| size.0));
+        migrate(&mut self.saved_window_height, main_area.map(|size| size.1));
+        migrate(&mut self.favorites_width, favorites_area.map(|size| size.0));
+        migrate(&mut self.favorites_height, favorites_area.map(|size| size.1));
+        migrate(&mut self.file_station_width, station_area.map(|size| size.0));
+        migrate(&mut self.file_station_height, station_area.map(|size| size.1));
+        changed
+    }
+
     /// One-time migration: old `sync_enabled` + `sync_data_dir` → `sync_backends` entry.
     fn migrate_sync_fields(&mut self) {
         if self.sync_enabled && !self.sync_data_dir.is_empty() && self.sync_backends.is_empty() {
@@ -536,7 +579,6 @@ impl AppSettings {
                 device_name,
                 last_sync_at: String::new(),
                 last_item_count: 0,
-                last_tag_count: 0,
                 sync_interval_secs: None,
                 webdav_url: String::new(),
                 webdav_root_url: String::new(),
@@ -604,6 +646,27 @@ impl AppSettings {
     /// - First run (empty config): seed all built-in types as visible.
     /// - Subsequent runs: append any new built-in keys that aren't in config yet.
     fn migrate_type_filter_config(&mut self) {
+        let merged_text = self
+            .type_filter_config
+            .iter()
+            .any(|entry| entry.key == "plain_text");
+        if merged_text {
+            let visible = self.type_filter_config.iter().any(|entry| {
+                matches!(entry.key.as_str(), "plain_text" | "rich_text") && entry.visible
+            });
+            let mut seen = false;
+            self.type_filter_config.retain_mut(|entry| {
+                if matches!(entry.key.as_str(), "plain_text" | "rich_text") {
+                    if seen {
+                        return false;
+                    }
+                    seen = true;
+                    entry.key = "rich_text".into();
+                    entry.visible = visible;
+                }
+                true
+            });
+        }
         if self.type_filter_config.is_empty() {
             // First run: seed from BUILTIN_TYPE_KEYS, all visible
             for key in BUILTIN_TYPE_KEYS {
@@ -621,7 +684,7 @@ impl AppSettings {
             .iter()
             .map(|e| e.key.clone())
             .collect();
-        let mut changed = false;
+        let mut changed = merged_text;
         for key in BUILTIN_TYPE_KEYS {
             if !known_keys.iter().any(|k| k == key) {
                 self.type_filter_config.push(TypeFilterEntry {
@@ -637,6 +700,7 @@ impl AppSettings {
     }
 
     pub fn save(&self) {
+        crate::services::poll_loop::wake();
         if let Err(error) = self.save_result() {
             log::error!("Failed to save settings: {error}");
         }
@@ -736,41 +800,6 @@ pub fn is_system_dark_mode() -> bool {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn is_system_dark_mode() -> bool {
     false
-}
-
-/// Detect system UI language. Returns "zh_CN" for Chinese systems, "en" otherwise.
-pub fn detect_system_language() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(key) = hkcu.open_subkey_with_flags(r"Control Panel\International", KEY_READ) {
-            if let Ok(locale) = key.get_value::<String, _>("LocaleName") {
-                if locale.starts_with("zh") {
-                    return "zh_CN".to_string();
-                }
-            }
-        }
-        "en".to_string()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // --- Safety: ensure we're on the main thread before calling currentLocale ---
-        if objc2::MainThreadMarker::new().is_none() {
-            return "en".to_string();
-        }
-        let locale = objc2_foundation::NSLocale::currentLocale();
-        let lang = locale.languageCode().to_string();
-        if lang.starts_with("zh") {
-            "zh_CN".to_string()
-        } else {
-            "en".to_string()
-        }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        "en".to_string()
-    }
 }
 
 /// How auto-start has to be registered on this machine.
@@ -1387,6 +1416,8 @@ pub fn migrate_database(old_path: &Path, new_path: &Path) -> Result<(), String> 
 pub fn spawn_new_process() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("get current executable path: {e}"))?;
     #[cfg(target_os = "windows")]
+    let parent_arg = format!("--restart-parent-pid={}", std::process::id());
+    #[cfg(target_os = "windows")]
     if admin_paste_mode() {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -1398,7 +1429,7 @@ pub fn spawn_new_process() -> Result<(), String> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let args: Vec<u16> = "--restart"
+        let args: Vec<u16> = format!("--restart {parent_arg}")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -1422,7 +1453,11 @@ pub fn spawn_new_process() -> Result<(), String> {
         log::info!("Started elevated process for restart");
         return Ok(());
     }
-    match Command::new(&exe).arg("--restart").spawn() {
+    let mut command = Command::new(&exe);
+    command.arg("--restart");
+    #[cfg(target_os = "windows")]
+    command.arg(parent_arg);
+    match command.spawn() {
         Ok(child) => {
             log::info!("Spawned new process (pid: {}) for restart", child.id());
             Ok(())
@@ -1484,23 +1519,6 @@ pub fn merge_configs(source: &AppSettings, target: &AppSettings, new_db_path: &s
     }
     merged.clipboard_app_blacklist = cb_blacklist;
 
-    // ── pinned_tag_ids: set union (ids may differ across DBs, but config merge
-    //    is best-effort — stale IDs are silently ignored on load) ──
-    let mut pinned = source.pinned_tag_ids.clone();
-    for id in &target.pinned_tag_ids {
-        if !pinned.contains(id) {
-            pinned.push(*id);
-        }
-    }
-    merged.pinned_tag_ids = pinned;
-
-    // Preserve source ordering and append tags known only to the target.
-    for uid in &target.tag_order {
-        if !merged.tag_order.contains(uid) {
-            merged.tag_order.push(uid.clone());
-        }
-    }
-
     // ── paste_shortcuts: merge by app_name (source takes precedence) ──
     let source_apps: Vec<&str> = source
         .paste_shortcuts
@@ -1554,6 +1572,59 @@ pub fn capture_gate(source_app_name: &str, blacklist: &[String], startup_done: b
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn per_hotkey_priority_persists_and_follows_rebinding() {
+        let mut settings = AppSettings::default();
+        settings.priority_hotkeys = vec!["Alt+V".into(), "Ctrl+K".into()];
+        settings.move_hotkey_priority("Alt+V", "Alt+J");
+        let decoded: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(decoded.priority_hotkeys, vec!["Ctrl+K", "Alt+J"]);
+        let old_config = toml::to_string(&AppSettings::default()).unwrap().lines()
+            .filter(|line| !line.starts_with("priority_hotkeys =")).collect::<Vec<_>>().join("\n");
+        assert!(toml::from_str::<AppSettings>(&old_config).unwrap().priority_hotkeys.is_empty());
+    }
+
+    #[test]
+    fn favorites_preferences_persist_and_old_configs_use_defaults() {
+        let mut settings = super::AppSettings::default();
+        settings.favorites_width = 0.65;
+        settings.favorites_height = 0.52;
+        settings.favorites_sort = super::FavoritesSort::Name;
+        settings.favorites_order = vec![u64::MAX.to_string(), "42".into()];
+        let encoded = toml::to_string(&settings).unwrap();
+        let decoded: super::AppSettings = toml::from_str(&encoded).unwrap();
+        assert_eq!(
+            (decoded.favorites_width, decoded.favorites_height),
+            (0.65, 0.52)
+        );
+        assert_eq!(decoded.favorites_sort, super::FavoritesSort::Name);
+        assert_eq!(decoded.favorites_order, settings.favorites_order);
+        let mut legacy = toml::Value::try_from(settings).unwrap();
+        for key in [
+            "favorites_width",
+            "favorites_height",
+            "favorites_sort",
+            "favorites_order",
+        ] {
+            legacy.as_table_mut().unwrap().remove(key);
+        }
+        let decoded: super::AppSettings = legacy.try_into().unwrap();
+        assert_eq!(decoded.favorites_sort, super::FavoritesSort::Manual);
+        assert_eq!(decoded.favorites_width, 0.0);
+        assert!(decoded.favorites_order.is_empty());
+    }
+
+    #[test]
+    fn station_hotkey_and_favorites_hotkey_persist_separately() {
+        let mut settings = super::AppSettings::default();
+        settings.file_station_hotkey = "Control+Alt+F".into();
+        settings.quick_hotkey = "Alt+F".into();
+        settings.quick_hotkey_enabled = true;
+        let decoded: super::AppSettings =
+            toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(decoded.file_station_hotkey, "Control+Alt+F");
+        assert_eq!(decoded.quick_hotkey, "Alt+F");
+    }
     use super::*;
 
     #[test]
@@ -1618,24 +1689,6 @@ mod tests {
     }
 
     #[test]
-    fn tag_order_defaults_for_old_settings_and_merges_by_uid() {
-        let source = AppSettings {
-            tag_order: vec!["b".into(), "a".into()],
-            ..Default::default()
-        };
-        let target = AppSettings {
-            tag_order: vec!["a".into(), "c".into()],
-            ..Default::default()
-        };
-        let merged = merge_configs(&source, &target, ":memory:");
-        assert_eq!(merged.tag_order, vec!["b", "a", "c"]);
-        let mut value = toml::Value::try_from(&source).unwrap();
-        value.as_table_mut().unwrap().remove("tag_order");
-        let old: AppSettings = value.try_into().unwrap();
-        assert!(old.tag_order.is_empty());
-    }
-
-    #[test]
     fn merge_configs_scalar_from_source() {
         let source = AppSettings {
             theme: "dark".into(),
@@ -1675,26 +1728,6 @@ mod tests {
         assert!(loaded.auto_fetch_url_title);
     }
 
-    #[test]
-    fn alt_shortcuts_enabled_defaults_on_and_round_trips_off() {
-        // Configs written before the key exist must keep the feature on.
-        let mut value = toml::Value::try_from(AppSettings::default()).unwrap();
-        value
-            .as_table_mut()
-            .unwrap()
-            .remove("alt_shortcuts_enabled");
-        let loaded: AppSettings = value.try_into().unwrap();
-        assert!(loaded.alt_shortcuts_enabled);
-
-        let changed = AppSettings {
-            alt_shortcuts_enabled: false,
-            ..loaded
-        };
-        let saved = toml::to_string(&changed).unwrap();
-        let restored: AppSettings = toml::from_str(&saved).unwrap();
-        assert!(!restored.alt_shortcuts_enabled);
-    }
-
     fn bk(id: &str, name: &str) -> BackendConfig {
         BackendConfig {
             id: id.into(),
@@ -1705,7 +1738,6 @@ mod tests {
             device_name: name.into(),
             last_sync_at: String::new(),
             last_item_count: 0,
-            last_tag_count: 0,
             sync_interval_secs: None,
             webdav_url: String::new(),
             webdav_root_url: String::new(),
@@ -1727,7 +1759,6 @@ mod tests {
             device_name: String::new(),
             last_sync_at: String::new(),
             last_item_count: 0,
-            last_tag_count: 0,
             sync_interval_secs: Some(600),
             webdav_url: "https://cloud.example.com/remote.php/dav/files/rains/Clippi".into(),
             webdav_root_url: String::new(),
@@ -1759,7 +1790,6 @@ mod tests {
             device_name: String::new(),
             last_sync_at: String::new(),
             last_item_count: 0,
-            last_tag_count: 0,
             sync_interval_secs: Some(600),
             webdav_url: String::new(),
             webdav_root_url: "https://cloud.example.com/dav/".into(),
@@ -1841,24 +1871,6 @@ mod tests {
         assert!(merged.hotkey_blacklist.contains(&"app1".into()));
         assert!(merged.hotkey_blacklist.contains(&"app2".into()));
         assert!(merged.hotkey_blacklist.contains(&"app3".into()));
-    }
-
-    #[test]
-    fn merge_configs_union_pinned_tags() {
-        let source = AppSettings {
-            pinned_tag_ids: vec![1, 2],
-            ..Default::default()
-        };
-        let target = AppSettings {
-            pinned_tag_ids: vec![2, 3],
-            ..Default::default()
-        };
-
-        let merged = merge_configs(&source, &target, "");
-        assert_eq!(merged.pinned_tag_ids.len(), 3);
-        assert!(merged.pinned_tag_ids.contains(&1));
-        assert!(merged.pinned_tag_ids.contains(&2));
-        assert!(merged.pinned_tag_ids.contains(&3));
     }
 
     #[test]
@@ -2158,38 +2170,6 @@ mod tests {
     }
 
     #[test]
-    fn emoji_picker_settings_are_backward_compatible_and_preserve_sequences() {
-        let mut serialized = toml::to_string(&AppSettings::default()).unwrap();
-        serialized = serialized
-            .lines()
-            .filter(|line| {
-                !line.starts_with("emoji_panel_enabled =")
-                    && !line.starts_with("recent_emojis =")
-                    && !line.starts_with("recent_kaomojis =")
-                    && !line.starts_with("recent_symbols =")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let legacy: AppSettings = toml::from_str(&serialized).unwrap();
-        assert!(!legacy.emoji_panel_enabled);
-        assert!(legacy.recent_emojis.is_empty());
-        assert!(legacy.recent_kaomojis.is_empty());
-        assert!(legacy.recent_symbols.is_empty());
-        let settings = AppSettings {
-            emoji_panel_enabled: true,
-            recent_emojis: vec!["🇨🇳".into(), "👨‍👩‍👧‍👦".into()],
-            recent_kaomojis: vec!["(•̀ᴗ•́)و".into(), "( ˘ ³˘)♥".into()],
-            recent_symbols: vec!["✓".into(), "→".into()],
-            ..Default::default()
-        };
-        let loaded: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
-        assert!(loaded.emoji_panel_enabled);
-        assert_eq!(loaded.recent_emojis, settings.recent_emojis);
-        assert_eq!(loaded.recent_kaomojis, settings.recent_kaomojis);
-        assert_eq!(loaded.recent_symbols, settings.recent_symbols);
-    }
-
-    #[test]
     fn paste_click_mode_roundtrips_through_toml() {
         let settings = AppSettings {
             paste_click_mode: "single_click".into(),
@@ -2417,14 +2397,18 @@ mod tests {
     /// and the elevated build must not fall back to the Run key silently.
     #[test]
     fn auto_start_method_is_a_user_session_registration_when_not_elevated() {
-        // The test harness runs filtered, so the Windows branch has to answer
-        // `UserSession` unless the exe itself carries the RUNASADMIN layer.
+        // Session elevation alone must not change the persistent startup method.
         let method = auto_start_method();
         assert!(matches!(
             method,
             AutoStartMethod::UserSession | AutoStartMethod::ElevatedTask
         ));
-        assert!(!is_process_elevated() || method == AutoStartMethod::ElevatedTask);
+        #[cfg(target_os = "windows")]
+        if std::env::current_exe().is_ok_and(|exe| exe_requests_elevation(&exe)) {
+            assert_eq!(method, AutoStartMethod::ElevatedTask);
+        } else {
+            assert_eq!(method, AutoStartMethod::UserSession);
+        }
     }
 }
 

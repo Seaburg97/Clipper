@@ -33,6 +33,7 @@ fn sender() -> &'static mpsc::Sender<Message> {
                         continue;
                     }
                 };
+                let _wake = crate::services::poll_loop::WakeOnDrop;
                 match retry_locked(|| persist(&job.path, &job.items, &job.timestamp)) {
                     Ok(affected) => {
                         // A reload may have observed the database while this

@@ -36,6 +36,7 @@ impl SettingsPanel {
         let show_source_app = app.settings.show_source_app;
         let auto_scroll_to_top = app.settings.auto_scroll_to_top;
         let copy_as_plain_text = app.settings.copy_as_plain_text;
+        let remove_blank_lines = app.settings.remove_blank_lines;
         let edit_auto_save = app.settings.edit_auto_save;
         let show_original_on_hover = app.settings.show_original_on_hover;
         let ocr_enabled = app.settings.ocr_enabled;
@@ -369,6 +370,22 @@ impl SettingsPanel {
             }
             .into_any_element(),
             self.render_toggle_row(
+                I18nKey::SettingRemoveBlankLines,
+                I18nKey::DescRemoveBlankLines,
+                I18nKey::DescRemoveBlankLines,
+                remove_blank_lines,
+                window,
+                cx,
+                |state, _, _, cx| {
+                    state.update(cx, |state, cx| {
+                        state.settings.remove_blank_lines = !state.settings.remove_blank_lines;
+                        state.settings.save();
+                        cx.notify();
+                    });
+                },
+            )
+            .into_any_element(),
+            self.render_toggle_row(
                 I18nKey::SettingCopyPlain,
                 I18nKey::DescCopyPlainOn,
                 I18nKey::DescCopyPlainOff,
@@ -519,7 +536,7 @@ impl SettingsPanel {
             let nums = ["1", "2", "3", "4", "5", "6"];
             let active_sound = SOUND_LIST
                 .iter()
-                .position(|(filename, _)| *filename == current)
+                .position(|(filename, _, _)| *filename == current)
                 .unwrap_or(0);
             let gen = self.copy_sound_anim_gen;
             let key = gen.wrapping_add(if enabled { 1 } else { 0 } << 32);
@@ -656,7 +673,7 @@ impl SettingsPanel {
                                 .drag_state(drag)
                                 .colors(colors)
                                 .on_change(move |index, _window, cx| {
-                                    let Some(&(filename, _)) = SOUND_LIST.get(index) else {
+                                    let Some(&(filename, _, _)) = SOUND_LIST.get(index) else {
                                         return;
                                     };
                                     preview_sound(filename);
@@ -691,7 +708,6 @@ impl SettingsPanel {
                         this.update(cx, |panel, cx| {
                             let open = !panel.privacy_types_popup_open;
                             panel.close_app_list_popups();
-                            panel.latest_hotkeys_popup_open = false;
                             panel.privacy_types_popup_open = open;
                             cx.notify();
                         });

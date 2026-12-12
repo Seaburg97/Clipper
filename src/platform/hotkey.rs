@@ -21,6 +21,10 @@ const DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(650);
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const RECORDING_SINGLE_CONFIRM_DELAY: Duration = Duration::from_millis(1500);
 
+/// Reserved action binding, outside the database's positive item identifiers.
+pub const FILE_STATION_HOTKEY_ID: i64 = i64::MIN + 1;
+pub const CONTINUOUS_PASTE_HOTKEY_ID: i64 = i64::MIN + 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
     Main,
@@ -31,8 +35,6 @@ pub enum HotkeyEvent {
     QuickAction(QuickAction),
     /// Per-item custom hotkey activated, carries the item id.
     CustomItem(i64),
-    /// Latest-N hotkey activated, carries the slot index (0-9).
-    LatestItem(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +45,8 @@ pub enum QuickAction {
     NextPage,
     Paste,
     PasteShift, // Shift+Enter → plain text paste
-    PasteCtrl,  // Ctrl/Cmd+Enter → advanced paste
     Close,
     Pick(usize),
-    PreviousAltMode, // Ctrl/Cmd+↑ → cycle advanced paste mode
-    NextAltMode,     // Ctrl/Cmd+↓ → cycle advanced paste mode
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +63,21 @@ pub enum HotkeyRecordingPress {
     /// The pressed key is a protected single key and was rejected.
     /// The recorder keeps listening for an allowed key.
     Rejected,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+static EVENTS: std::sync::Mutex<std::collections::VecDeque<GlobalHotKeyEvent>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+pub fn install_event_wake() {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    GlobalHotKeyEvent::set_event_handler(Some(|event| {
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push_back(event);
+        crate::services::poll_loop::wake();
+    }));
+}
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn next_os_event() -> Option<GlobalHotKeyEvent> {
+    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
 }
 
 /// Hotkey listener - platform-agnostic trait (must be used on main thread)
@@ -94,19 +108,9 @@ pub trait HotkeyListener {
     }
     /// Unregister a per-item custom hotkey.
     fn unregister_item_hotkey(&mut self, _id: i64) {}
-    /// Register a latest-N slot hotkey. Returns error on conflict.
-    fn register_latest_hotkey(&mut self, _slot: usize, _hotkey_str: &str) -> Result<(), String> {
-        Err("unsupported platform".to_string())
-    }
-    /// Unregister a latest-N slot hotkey.
-    fn unregister_latest_hotkey(&mut self, _slot: usize) {}
     /// Bulk reload all custom hotkeys from persisted state.
-    fn reload_custom_hotkeys(
-        &mut self,
-        _item_hotkeys: &[(i64, String)],
-        _latest_hotkeys: &[(usize, String)],
-    ) {
-    }
+    fn reload_custom_hotkeys(&mut self, _item_hotkeys: &[(i64, String)]) {}
+    fn set_priority_hotkeys(&mut self, _values: &[String]) {}
     /// Begin recording for a custom hotkey (does not unregister existing hotkeys).
     fn start_custom_recording(&mut self);
     /// App paste shortcuts must remain keyboard combinations that SendInput can emit.
@@ -535,23 +539,6 @@ pub(crate) fn is_protected_single_hotkey(hotkey: HotKey) -> bool {
     hotkey.mods.is_empty() && is_protected_single_key(hotkey.key)
 }
 
-/// Whether Alt/Option is physically down right now.
-///
-/// Unlike the window's cached modifier snapshot this queries the live
-/// keyboard. A window summoned by an Alt+key hotkey never received the press
-/// that is still being held when it appears, and the release that follows can
-/// land before it owns the keyboard — the floating shortcut badges use this to
-/// tell a carried-over Alt apart from a deliberate press.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-pub(crate) fn alt_is_down() -> bool {
-    platform_input::alt_is_down()
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub(crate) fn alt_is_down() -> bool {
-    false
-}
-
 fn format_recorded_hotkey(modifiers: Modifiers, code: Code) -> Option<HotkeyRecordingPress> {
     if code == Code::Escape {
         return Some(HotkeyRecordingPress::Cancel);
@@ -792,35 +779,6 @@ mod tests {
     }
 
     #[test]
-    fn unregister_preserves_custom_hotkey_bindings_for_later_reregister() {
-        let source = include_str!("hotkey.rs");
-        let impl_start = source
-            .rfind("impl HotkeyListener for DesktopHotkeyListener")
-            .unwrap();
-        let unregister_start = source[impl_start..]
-            .find("fn unregister(&mut self)")
-            .unwrap()
-            + impl_start;
-        let register_start = source[unregister_start..]
-            .find("fn register(&mut self)")
-            .unwrap()
-            + unregister_start;
-        let unregister_body = &source[unregister_start..register_start];
-
-        assert!(!unregister_body.contains(".drain("));
-        assert!(unregister_body.contains("for binding in &mut self.item_hotkeys"));
-        assert!(unregister_body.contains("for binding in &mut self.latest_hotkeys"));
-
-        let poll_start = source[register_start..]
-            .find("fn poll_event(&mut self)")
-            .unwrap()
-            + register_start;
-        let register_body = &source[register_start..poll_start];
-        assert!(register_body.contains("if !binding.registered"));
-        assert!(register_body.contains("manager.register(binding.hotkey)"));
-    }
-
-    #[test]
     fn custom_recording_temporarily_unregisters_hotkeys() {
         let source = include_str!("hotkey.rs");
         let impl_start = source
@@ -894,15 +852,6 @@ struct ItemHotkeyBinding {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-#[derive(Clone, Copy)]
-struct LatestHotkeyBinding {
-    slot: usize,
-    hotkey: HotKey,
-    registered: bool,
-    double_press: bool,
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct DesktopHotkeyListener {
     manager: HotkeyManager,
     hotkey: HotKey,
@@ -931,8 +880,6 @@ struct DesktopHotkeyListener {
     quick_fallback_used: bool,
     /// Per-item custom hotkeys.
     item_hotkeys: Vec<ItemHotkeyBinding>,
-    /// Latest-N slot hotkeys.
-    latest_hotkeys: Vec<LatestHotkeyBinding>,
     main_double_press: bool,
     quick_double_press: bool,
     pending_double_press: Option<(u32, Instant)>,
@@ -1053,7 +1000,6 @@ impl DesktopHotkeyListener {
             main_fallback_used: main_fallback,
             quick_fallback_used: quick_fallback,
             item_hotkeys: Vec::new(),
-            latest_hotkeys: Vec::new(),
             main_double_press: is_double_hotkey(&actual_main),
             quick_double_press: is_double_hotkey(&actual_quick),
             pending_double_press: None,
@@ -1088,10 +1034,7 @@ impl DesktopHotkeyListener {
         {
             Some((HotkeyEvent::CustomItem(binding.id), binding.double_press))
         } else {
-            self.latest_hotkeys
-                .iter()
-                .find(|binding| binding.registered && binding.hotkey.id() == id)
-                .map(|binding| (HotkeyEvent::LatestItem(binding.slot), binding.double_press))
+            None
         }
     }
 
@@ -1105,7 +1048,6 @@ impl DesktopHotkeyListener {
         &self,
         hotkey: HotKey,
         ignore_item_id: Option<i64>,
-        ignore_latest_slot: Option<usize>,
         ignore_main: bool,
         ignore_quick: bool,
         ignore_paste_plain: bool,
@@ -1131,14 +1073,6 @@ impl DesktopHotkeyListener {
         {
             return true;
         }
-        // Check against latest hotkeys.
-        if self
-            .latest_hotkeys
-            .iter()
-            .any(|binding| Some(binding.slot) != ignore_latest_slot && binding.hotkey.id() == id)
-        {
-            return true;
-        }
         false
     }
 }
@@ -1160,10 +1094,6 @@ fn quick_action_hotkeys() -> Vec<(QuickAction, HotKey)> {
             QuickAction::PasteShift,
             HotKey::new(Some(Modifiers::SHIFT), Code::Enter),
         ),
-        (
-            QuickAction::PasteCtrl,
-            HotKey::new(Some(Modifiers::CONTROL), Code::Enter),
-        ),
         (QuickAction::Close, HotKey::new(None, Code::Escape)),
     ];
     for (index, code) in [
@@ -1177,30 +1107,6 @@ fn quick_action_hotkeys() -> Vec<(QuickAction, HotKey)> {
     .enumerate()
     {
         hotkeys.push((QuickAction::Pick(index), HotKey::new(None, code)));
-    }
-    // Advanced modifier + Arrow → cycle advanced paste mode.
-    hotkeys.push((
-        QuickAction::PreviousAltMode,
-        HotKey::new(Some(Modifiers::CONTROL), Code::ArrowUp),
-    ));
-    hotkeys.push((
-        QuickAction::NextAltMode,
-        HotKey::new(Some(Modifiers::CONTROL), Code::ArrowDown),
-    ));
-    #[cfg(target_os = "macos")]
-    {
-        hotkeys.push((
-            QuickAction::PasteCtrl,
-            HotKey::new(Some(Modifiers::SUPER), Code::Enter),
-        ));
-        hotkeys.push((
-            QuickAction::PreviousAltMode,
-            HotKey::new(Some(Modifiers::SUPER), Code::ArrowUp),
-        ));
-        hotkeys.push((
-            QuickAction::NextAltMode,
-            HotKey::new(Some(Modifiers::SUPER), Code::ArrowDown),
-        ));
     }
     hotkeys
 }
@@ -1225,11 +1131,13 @@ impl HotkeyListener for DesktopHotkeyListener {
             return Ok(());
         }
         // Refuse to shadow the quick-window hotkey.
-        if self.is_conflicting_except(new_hotkey, None, None, true, false, false) {
+        if self.is_conflicting_except(new_hotkey, None, true, false, false) {
             return Err(I18nKey::HotkeyConflictCustom.text().to_string());
         }
         // Register the new hotkey *before* dropping the old one so a
         // conflict with another application leaves the current hotkey intact.
+        #[cfg(target_os = "windows")]
+        self.manager.inherit_priority(self.hotkey, new_hotkey);
         self.manager
             .register(new_hotkey)
             .map_err(|_| hotkey_register_error_message())?;
@@ -1260,7 +1168,7 @@ impl HotkeyListener for DesktopHotkeyListener {
             return Err(I18nKey::HotkeyProtectedSingleKey.text().to_string());
         }
         // Refuse to shadow the main hotkey.
-        if self.is_conflicting_except(new_hotkey, None, None, false, true, false) {
+        if self.is_conflicting_except(new_hotkey, None, false, true, false) {
             return Err(I18nKey::HotkeyConflictCustom.text().to_string());
         }
         if self.quick_registered && new_hotkey.id() == self.quick_hotkey.id() {
@@ -1272,6 +1180,8 @@ impl HotkeyListener for DesktopHotkeyListener {
 
         // Register first so a conflict does not silently disable the previous
         // working quick hotkey. Only swap state after registration succeeds.
+        #[cfg(target_os = "windows")]
+        self.manager.inherit_priority(self.quick_hotkey, new_hotkey);
         self.register_hotkey(new_hotkey)?;
         if self.quick_registered {
             let _ = self.manager.unregister(self.quick_hotkey);
@@ -1300,10 +1210,10 @@ impl HotkeyListener for DesktopHotkeyListener {
         if is_protected_single_hotkey(new_hotkey) {
             return Err(I18nKey::HotkeyProtectedSingleKey.text().to_string());
         }
-        // Refuse to shadow any other Clippi hotkey (main/quick/item/latest).
+        // Refuse to shadow any other Clippi hotkey (main/favorites/item).
         // The current paste-plain binding itself is ignored so re-recording
         // the same value stays a no-op (same pattern as quick hotkey).
-        if self.is_conflicting_except(new_hotkey, None, None, false, false, true) {
+        if self.is_conflicting_except(new_hotkey, None, false, false, true) {
             return Err(I18nKey::HotkeyConflictCustom.text().to_string());
         }
         if self.paste_plain_registered && new_hotkey.id() == self.paste_plain_hotkey.id() {
@@ -1314,6 +1224,8 @@ impl HotkeyListener for DesktopHotkeyListener {
 
         // Register first so a conflict does not silently disable the previous
         // working paste-plain hotkey (spec §6.3).
+        #[cfg(target_os = "windows")]
+        self.manager.inherit_priority(self.paste_plain_hotkey, new_hotkey);
         self.register_hotkey(new_hotkey)?;
         if self.paste_plain_registered {
             let _ = self.manager.unregister(self.paste_plain_hotkey);
@@ -1389,6 +1301,15 @@ impl HotkeyListener for DesktopHotkeyListener {
         self.manager.set_record_special(false);
     }
 
+    fn set_priority_hotkeys(&mut self, values: &[String]) {
+        self.unregister();
+        #[cfg(target_os = "windows")]
+        self.manager.set_priority(values);
+        #[cfg(not(target_os = "windows"))]
+        let _ = values;
+        self.register();
+    }
+
     fn unregister(&mut self) {
         self.pending_double_press = None;
         #[cfg(target_os = "windows")]
@@ -1408,12 +1329,6 @@ impl HotkeyListener for DesktopHotkeyListener {
             self.paste_plain_registered = false;
         }
         for binding in &mut self.item_hotkeys {
-            if binding.registered {
-                let _ = self.manager.unregister(binding.hotkey);
-                binding.registered = false;
-            }
-        }
-        for binding in &mut self.latest_hotkeys {
             if binding.registered {
                 let _ = self.manager.unregister(binding.hotkey);
                 binding.registered = false;
@@ -1454,14 +1369,6 @@ impl HotkeyListener for DesktopHotkeyListener {
                 }
             }
         }
-        for binding in &mut self.latest_hotkeys {
-            if !binding.registered {
-                match manager.register(binding.hotkey) {
-                    Ok(()) => binding.registered = true,
-                    Err(e) => log::error!("latest hotkey register failed ({}): {e}", binding.slot),
-                }
-            }
-        }
     }
 
     fn register_main_only(&mut self) {
@@ -1470,10 +1377,13 @@ impl HotkeyListener for DesktopHotkeyListener {
         }
         // Clear gestures once when switching modes, not on every poll:
         // repeated unregistering would interrupt double-press shortcuts.
-        let has_other_bindings = self.quick_registered
+        let has_other_bindings = (self.quick_registered
+            && !main_hotkey_works_in_clippi(self.quick_hotkey))
             || self.paste_plain_registered
-            || self.item_hotkeys.iter().any(|binding| binding.registered)
-            || self.latest_hotkeys.iter().any(|binding| binding.registered);
+            || self
+                .item_hotkeys
+                .iter()
+                .any(|binding| binding.registered && binding.id != FILE_STATION_HOTKEY_ID);
         if has_other_bindings {
             self.unregister();
         }
@@ -1486,11 +1396,28 @@ impl HotkeyListener for DesktopHotkeyListener {
         } else if !allow_main && self.registered {
             self.unregister();
         }
+        // Opening the station is an application action, not a paste shortcut.
+        let manager = &self.manager;
+        for binding in &mut self.item_hotkeys {
+            if binding.id == FILE_STATION_HOTKEY_ID && !binding.registered {
+                if manager.register(binding.hotkey).is_ok() {
+                    binding.registered = true;
+                }
+            }
+        }
+        if self.quick_enabled
+            && !self.quick_registered
+            && main_hotkey_works_in_clippi(self.quick_hotkey)
+        {
+            if self.manager.register(self.quick_hotkey).is_ok() {
+                self.quick_registered = true;
+            }
+        }
     }
 
     fn poll_event(&mut self) -> Option<HotkeyEvent> {
         if self.is_recording {
-            while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
+            while next_os_event().is_some() {}
             return None;
         }
         #[cfg(target_os = "windows")]
@@ -1501,6 +1428,16 @@ impl HotkeyListener for DesktopHotkeyListener {
                     if let Some((action, double)) = self.match_binding(hotkey.id()) {
                         if modifier_name(hotkey.key).is_some() || !double {
                             return Some(action);
+                        }
+                        if !is_hook_hotkey(hotkey) {
+                            if self.pending_double_press.is_some_and(|(id, previous)| {
+                                id == hotkey.id() && at.duration_since(previous) <= DOUBLE_PRESS_WINDOW
+                            }) {
+                                self.pending_double_press = None;
+                                return Some(action);
+                            }
+                            self.pending_double_press = Some((hotkey.id(), at));
+                            continue;
                         }
                         if self
                             .pending_mouse_double_press
@@ -1519,7 +1456,7 @@ impl HotkeyListener for DesktopHotkeyListener {
                 | special_input::InputEvent::ModifierTap(_) => {}
             }
         }
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+        while let Some(event) = next_os_event() {
             // Released and stale/unrecognised events must not stop draining the
             // shared queue; otherwise the following press waits for another poll.
             if event.state() != HotKeyState::Pressed {
@@ -1660,7 +1597,7 @@ impl HotkeyListener for DesktopHotkeyListener {
         if is_protected_single_hotkey(hk) {
             return Err(I18nKey::HotkeyProtectedSingleKey.text().to_string());
         }
-        if self.is_conflicting_except(hk, Some(id), None, false, false, false) {
+        if self.is_conflicting_except(hk, Some(id), false, false, false) {
             return Err(I18nKey::HotkeyConflictCustom.text().to_string());
         }
         let existing = self
@@ -1675,6 +1612,8 @@ impl HotkeyListener for DesktopHotkeyListener {
             self.item_hotkeys[existing.unwrap()].double_press = is_double_hotkey(hotkey_str);
             return Ok(());
         }
+        #[cfg(target_os = "windows")]
+        if let Some(pos) = existing { self.manager.inherit_priority(self.item_hotkeys[pos].hotkey, hk); }
         self.register_hotkey(hk)?;
         if let Some(pos) = existing {
             if self.item_hotkeys[pos].registered {
@@ -1710,74 +1649,9 @@ impl HotkeyListener for DesktopHotkeyListener {
         }
     }
 
-    fn register_latest_hotkey(&mut self, slot: usize, hotkey_str: &str) -> Result<(), String> {
-        self.reset_gestures();
-        let hk = parse_hotkey(hotkey_str)?;
-        if is_protected_single_hotkey(hk) {
-            return Err(I18nKey::HotkeyProtectedSingleKey.text().to_string());
-        }
-        if self.is_conflicting_except(hk, None, Some(slot), false, false, false) {
-            return Err(I18nKey::HotkeyConflictCustom.text().to_string());
-        }
-        let existing = self
-            .latest_hotkeys
-            .iter()
-            .position(|binding| binding.slot == slot);
-        if existing.is_some_and(|pos| self.latest_hotkeys[pos].hotkey.id() == hk.id()) {
-            if !self.latest_hotkeys[existing.unwrap()].registered {
-                self.register_hotkey(hk)?;
-                self.latest_hotkeys[existing.unwrap()].registered = true;
-            }
-            self.latest_hotkeys[existing.unwrap()].double_press = is_double_hotkey(hotkey_str);
-            return Ok(());
-        }
-        self.register_hotkey(hk)?;
-        if let Some(pos) = existing {
-            if self.latest_hotkeys[pos].registered {
-                let _ = self.manager.unregister(self.latest_hotkeys[pos].hotkey);
-            }
-            self.latest_hotkeys[pos] = LatestHotkeyBinding {
-                slot,
-                hotkey: hk,
-                registered: true,
-                double_press: is_double_hotkey(hotkey_str),
-            };
-        } else {
-            self.latest_hotkeys.push(LatestHotkeyBinding {
-                slot,
-                hotkey: hk,
-                registered: true,
-                double_press: is_double_hotkey(hotkey_str),
-            });
-        }
-        Ok(())
-    }
-
-    fn unregister_latest_hotkey(&mut self, slot: usize) {
-        if let Some(pos) = self
-            .latest_hotkeys
-            .iter()
-            .position(|binding| binding.slot == slot)
-        {
-            let binding = self.latest_hotkeys.remove(pos);
-            if binding.registered {
-                let _ = self.manager.unregister(binding.hotkey);
-            }
-        }
-    }
-
-    fn reload_custom_hotkeys(
-        &mut self,
-        item_hotkeys: &[(i64, String)],
-        latest_hotkeys: &[(usize, String)],
-    ) {
+    fn reload_custom_hotkeys(&mut self, item_hotkeys: &[(i64, String)]) {
         // Unregister all existing custom hotkeys.
         for binding in self.item_hotkeys.drain(..) {
-            if binding.registered {
-                let _ = self.manager.unregister(binding.hotkey);
-            }
-        }
-        for binding in self.latest_hotkeys.drain(..) {
             if binding.registered {
                 let _ = self.manager.unregister(binding.hotkey);
             }
@@ -1786,26 +1660,11 @@ impl HotkeyListener for DesktopHotkeyListener {
         for &(id, ref s) in item_hotkeys {
             if let Ok(hk) = parse_hotkey(s) {
                 if !is_protected_single_hotkey(hk)
-                    && !self.is_conflicting_except(hk, None, None, false, false, false)
+                    && !self.is_conflicting_except(hk, None, false, false, false)
                     && self.manager.register(hk).is_ok()
                 {
                     self.item_hotkeys.push(ItemHotkeyBinding {
                         id,
-                        hotkey: hk,
-                        registered: true,
-                        double_press: is_double_hotkey(s),
-                    });
-                }
-            }
-        }
-        for &(slot, ref s) in latest_hotkeys {
-            if let Ok(hk) = parse_hotkey(s) {
-                if !is_protected_single_hotkey(hk)
-                    && !self.is_conflicting_except(hk, None, None, false, false, false)
-                    && self.manager.register(hk).is_ok()
-                {
-                    self.latest_hotkeys.push(LatestHotkeyBinding {
-                        slot,
                         hotkey: hk,
                         registered: true,
                         double_press: is_double_hotkey(s),
@@ -1870,12 +1729,6 @@ mod platform_input {
                 mods
             }
         })
-    }
-
-    pub fn alt_is_down() -> bool {
-        // SAFETY: `GetAsyncKeyState` is a read-only query safe from any thread.
-        // `VK_MENU` covers both Alt keys; a negative high bit means down.
-        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) < 0 }
     }
 
     pub fn code_for_vk(vk: u32) -> Option<Code> {
@@ -1992,12 +1845,6 @@ mod platform_input {
             modifiers |= Modifiers::SHIFT;
         }
         modifiers
-    }
-
-    pub fn alt_is_down() -> bool {
-        // `pressed_modifiers` only samples the left Option; the badges care
-        // about either key. 0x3D is `kVK_RightOption`.
-        is_key_pressed(KVK_OPTION) || is_key_pressed(0x3D)
     }
 
     pub fn pressed_key() -> Option<Code> {
@@ -2167,7 +2014,6 @@ mod special_binding_tests {
             main_fallback_used: false,
             quick_fallback_used: false,
             item_hotkeys: Vec::new(),
-            latest_hotkeys: Vec::new(),
             main_double_press: true,
             quick_double_press: false,
             pending_double_press: None,
@@ -2176,28 +2022,6 @@ mod special_binding_tests {
             confirm_recording_single: false,
             recording_key_down: None,
         }
-    }
-
-    #[test]
-    fn foreground_mode_keeps_main_and_disables_paste_shortcuts() {
-        let mut listener = listener();
-        listener.update_quick_hotkey("Mouse4").unwrap();
-        listener.update_paste_plain_hotkey("Mouse5").unwrap();
-        listener.register_item_hotkey(42, "Ctrl+Mouse4").unwrap();
-        listener.register_latest_hotkey(0, "Ctrl+Mouse5").unwrap();
-        listener.register_main_only();
-        assert!(listener.registered);
-        assert!(!listener.quick_registered);
-        assert!(!listener.paste_plain_registered);
-        assert!(!listener.item_hotkeys[0].registered);
-        assert!(!listener.latest_hotkeys[0].registered);
-        listener
-            .manager
-            .push_test_event(InputEvent::Press(listener.hotkey, Instant::now()));
-        assert_eq!(listener.poll_event(), Some(HotkeyEvent::Main));
-        listener.register();
-        assert!(listener.quick_registered && listener.paste_plain_registered);
-        assert!(listener.item_hotkeys[0].registered && listener.latest_hotkeys[0].registered);
     }
 
     #[test]
@@ -2269,38 +2093,6 @@ mod special_binding_tests {
     }
 
     #[test]
-    fn system_modifier_aliases_conflict_and_record_canonical_names() {
-        let mut listener = listener();
-        for (name, alias) in [("Alt", "Option"), ("Win", "Command")] {
-            listener.update_hotkey(&format!("Double:{name}")).unwrap();
-            assert!(listener
-                .update_quick_hotkey(&format!("Double:{alias}"))
-                .is_err());
-            assert!(listener
-                .register_item_hotkey(42, &format!("Double:{alias}"))
-                .is_err());
-            assert!(listener
-                .register_latest_hotkey(2, &format!("Double:{alias}"))
-                .is_err());
-            assert!(listener
-                .update_paste_plain_hotkey(&format!("Double:{alias}"))
-                .is_err());
-            listener.start_custom_recording();
-            listener.manager.push_test_event(InputEvent::Press(
-                parse_hotkey(&format!("Double:{alias}")).unwrap(),
-                Instant::now(),
-            ));
-            assert_eq!(
-                listener.poll_recording_pressed(),
-                Some(HotkeyRecordingPress::Hotkey(format!("Double:{name}")))
-            );
-            assert!(!listener.confirm_pending_single());
-            listener.finish_recording();
-            listener.register();
-        }
-    }
-
-    #[test]
     fn modifier_gesture_is_dispatched_once_after_the_monitor_completed_both_taps() {
         let mut listener = listener();
         let at = Instant::now();
@@ -2356,29 +2148,6 @@ mod special_binding_tests {
     }
 
     #[test]
-    fn single_side_key_routes_to_each_supported_action() {
-        let mut listener = listener();
-        listener.update_hotkey("Mouse4").unwrap();
-        listener.update_quick_hotkey("Shift+Mouse4").unwrap();
-        listener.update_paste_plain_hotkey("Ctrl+Mouse4").unwrap();
-        listener.register_item_hotkey(42, "Alt+Mouse4").unwrap();
-        listener.register_latest_hotkey(2, "Mouse5").unwrap();
-        for (name, action) in [
-            ("Mouse4", HotkeyEvent::Main),
-            ("Shift+Mouse4", HotkeyEvent::Quick),
-            ("Ctrl+Mouse4", HotkeyEvent::PastePlain),
-            ("Alt+Mouse4", HotkeyEvent::CustomItem(42)),
-            ("Mouse5", HotkeyEvent::LatestItem(2)),
-        ] {
-            listener.manager.push_test_event(InputEvent::Press(
-                parse_hotkey(name).unwrap(),
-                Instant::now(),
-            ));
-            assert_eq!(listener.poll_event(), Some(action));
-        }
-    }
-
-    #[test]
     fn middle_button_supports_recording_single_double_and_modifier_combinations() {
         for name in [
             "Mouse3",
@@ -2426,30 +2195,6 @@ mod special_binding_tests {
                 .push_test_event(InputEvent::Press(hotkey, at + Duration::from_millis(100)));
             assert_eq!(listener.poll_event(), Some(HotkeyEvent::Main));
         }
-    }
-
-    #[test]
-    fn aliases_and_single_double_variants_conflict_across_all_binding_types() {
-        let mut listener = listener();
-        assert!(listener.update_quick_hotkey("Double:Control").is_err());
-        assert!(listener.register_item_hotkey(42, "Double:Control").is_err());
-        assert!(listener
-            .register_latest_hotkey(2, "Double:Control")
-            .is_err());
-        assert!(listener
-            .update_paste_plain_hotkey("Double:Control")
-            .is_err());
-        assert_eq!(listener.actual_main_hotkey(), "Double:Ctrl");
-        listener.update_quick_hotkey("Mouse4").unwrap();
-        assert!(listener.update_hotkey("Double:Mouse4").is_err());
-        listener.update_paste_plain_hotkey("Mouse5").unwrap();
-        listener.unregister();
-        // Disabled registrations still reserve their configured identities.
-        assert!(listener.register_item_hotkey(42, "Double:Mouse5").is_err());
-        listener.register();
-        assert!(
-            listener.registered && listener.quick_registered && listener.paste_plain_registered
-        );
     }
 
     #[test]

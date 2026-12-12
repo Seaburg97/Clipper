@@ -1,6 +1,6 @@
 //! Windows physical-input capture for modifier taps and middle/side mouse shortcuts.
-//! The callbacks never consume keyboard input or touch GPUI. Only configured
-//! middle/side-button down/up pairs (and side buttons during recording) are claimed.
+//! Callbacks consume only explicitly prioritized keyboard shortcuts and configured
+//! middle/side mouse buttons. Input capture never touches GPUI.
 
 use super::{
     is_hook_hotkey, modifier_name, platform_input, Code, HotKey, Modifiers, DOUBLE_PRESS_WINDOW,
@@ -60,6 +60,8 @@ struct InputState {
     tap: Option<Tap>,
     previous_tap: Option<Tap>,
     bindings: Vec<HotKey>,
+    priority: Vec<HotKey>,
+    keyboard_claimed: [bool; 256],
     recording: bool,
     record_special: bool,
     foreground: usize,
@@ -76,6 +78,8 @@ impl Default for InputState {
             tap: None,
             previous_tap: None,
             bindings: Vec::new(),
+            priority: Vec::new(),
+            keyboard_claimed: [false; 256],
             recording: false,
             record_special: true,
             foreground: 0,
@@ -141,7 +145,9 @@ impl InputState {
             // Never stitch together taps across an overflow or registration change.
             self.reset();
         }
+        let actionable = self.recording || matches!(event, InputEvent::Press(_, _));
         self.events.push_back(event);
+        if actionable { crate::services::poll_loop::wake(); }
     }
 
     fn reset(&mut self) {
@@ -165,6 +171,39 @@ impl InputState {
             .fold(Modifiers::empty(), |mods, vk| {
                 mods | modifier(vk).unwrap().1
             })
+    }
+
+    fn dispatch_keyboard(&mut self, vk: u32, pressed: bool, injected: bool, at: Instant, foreground: usize) -> bool {
+        self.observe_focus(foreground);
+        let claimed = self.claim_keyboard(vk, pressed, injected, at);
+        if claimed {
+            self.down[vk as usize] = pressed;
+            self.tap = None;
+            self.previous_tap = None;
+        } else {
+            self.keyboard(vk, pressed, injected, at, foreground);
+        }
+        claimed
+    }
+
+    fn claim_keyboard(&mut self, vk: u32, pressed: bool, injected: bool, at: Instant) -> bool {
+        if injected || vk >= 256 { return false; }
+        let index = vk as usize;
+        if self.keyboard_claimed[index] {
+            if !pressed { self.keyboard_claimed[index] = false; }
+            return true;
+        }
+        if !pressed || self.recording || self.down[index] || modifier(vk).is_some() {
+            return false;
+        }
+        let Some(code) = platform_input::code_for_vk(vk) else { return false; };
+        let hotkey = HotKey::new(Some(self.modifiers()), code);
+        if self.priority.contains(&hotkey) && self.bindings.contains(&hotkey) {
+            self.keyboard_claimed[index] = true;
+            self.enqueue(InputEvent::Press(hotkey, at));
+            return true;
+        }
+        false
     }
 
     fn keyboard(&mut self, vk: u32, pressed: bool, injected: bool, at: Instant, foreground: usize) {
@@ -386,6 +425,8 @@ thread_local! {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut claimed = false;
+    let mut mask_alt = false;
     if code >= 0
         && matches!(
             wparam as u32,
@@ -399,13 +440,27 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if let Some(state) = slot.borrow().as_ref() {
                 let mut state = state.lock().expect("hotkey input lock poisoned");
                 let physical_vk = physical_key(event.vkCode, event.scanCode, event.flags);
-                state.keyboard(
+                // A hook can miss a release while Windows owns a system menu.
+                // Reconcile other modifiers before building the next chord.
+                // The current key is excluded: async state is updated only
+                // after the low-level hook returns.
+                for vk in [0xa0usize, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c] {
+                    if vk != physical_vk as usize
+                        && state.down[vk]
+                        && unsafe { GetAsyncKeyState(vk as i32) } >= 0
+                    {
+                        state.down[vk] = false;
+                    }
+                }
+                let first_press = pressed && !state.down.get(physical_vk as usize).copied().unwrap_or(false);
+                claimed = state.dispatch_keyboard(
                     physical_vk,
                     pressed,
                     event.flags & LLKHF_INJECTED != 0,
                     Instant::now(),
                     unsafe { GetForegroundWindow() } as usize,
                 );
+                mask_alt = claimed && first_press && state.modifiers().contains(Modifiers::ALT);
                 if state.recording && modifier(physical_vk).is_some() {
                     let trace = ModifierTrace {
                         raw_vk: event.vkCode,
@@ -425,11 +480,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
         });
     }
-    // Keyboard events always reach the OS, IME and other hooks immediately.
+    if mask_alt { crate::platform::paste::mask_alt_menu(); }
+    if claimed { return 1; }
+    // Unmatched and injected events pass through immediately.
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Motion is not a shortcut gesture: avoid shared-state locks at mouse polling rates.
+    if code < 0 || wparam as u32 == WM_MOUSEMOVE {
+        return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
+    }
     let mut claimed = false;
     if code >= 0 {
         // SAFETY: Windows supplies MSLLHOOKSTRUCT for a non-negative mouse hook code.
@@ -561,6 +622,7 @@ impl Drop for InputMonitor {
 pub(super) struct HotkeyManager {
     os: GlobalHotKeyManager,
     monitor: Option<InputMonitor>,
+    priority: std::cell::RefCell<Vec<HotKey>>,
 }
 
 impl HotkeyManager {
@@ -573,11 +635,13 @@ impl HotkeyManager {
                 None
             }
         };
-        Ok(Self { os, monitor })
+        let priority = crate::core::settings::AppSettings::load().priority_hotkeys.iter()
+            .filter_map(|value| super::parse_hotkey(value).ok()).collect();
+        Ok(Self { os, monitor, priority: RefCell::new(priority) })
     }
 
     pub fn register(&self, hotkey: HotKey) -> Result<(), String> {
-        if is_hook_hotkey(hotkey) {
+        if is_hook_hotkey(hotkey) || self.priority.borrow().contains(&hotkey) {
             let monitor = self
                 .monitor
                 .as_ref()
@@ -588,6 +652,7 @@ impl HotkeyManager {
             }
             state.reset();
             state.bindings.push(hotkey);
+            if self.priority.borrow().contains(&hotkey) { state.priority.push(hotkey); }
             Ok(())
         } else {
             self.os.register(hotkey).map_err(|error| error.to_string())
@@ -595,12 +660,15 @@ impl HotkeyManager {
     }
 
     pub fn unregister(&self, hotkey: HotKey) -> Result<(), String> {
+        let mut hooked = false;
         if let Some(monitor) = &self.monitor {
             let mut state = monitor.state.lock().expect("hotkey input lock poisoned");
             state.reset();
+            hooked = state.bindings.contains(&hotkey);
             state.bindings.retain(|binding| binding != &hotkey);
+            state.priority.retain(|binding| binding != &hotkey);
         }
-        if is_hook_hotkey(hotkey) {
+        if hooked || is_hook_hotkey(hotkey) {
             Ok(())
         } else {
             self.os
@@ -609,11 +677,25 @@ impl HotkeyManager {
         }
     }
 
+    pub fn inherit_priority(&self, previous: HotKey, next: HotKey) {
+        let mut priority = self.priority.borrow_mut();
+        if priority.contains(&previous) && !priority.contains(&next) { priority.push(next); }
+    }
+
+    pub fn set_priority(&self, values: &[String]) {
+        *self.priority.borrow_mut() = values.iter().filter_map(|value| super::parse_hotkey(value).ok()).collect();
+    }
+
     pub fn set_recording(&self, recording: bool) {
         if let Some(monitor) = &self.monitor {
             let mut state = monitor.state.lock().expect("hotkey input lock poisoned");
             state.reset();
             state.recording = recording;
+            if recording && monitor.thread_id != 0 {
+                for vk in [0xa0usize, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c] {
+                    state.down[vk] = unsafe { GetAsyncKeyState(vk as i32) } < 0;
+                }
+            }
             state.record_special = true;
         }
     }
@@ -640,6 +722,7 @@ impl HotkeyManager {
     pub fn for_test(bindings: Vec<HotKey>) -> Self {
         Self {
             os: GlobalHotKeyManager::new().unwrap(),
+            priority: RefCell::new(Vec::new()),
             monitor: Some(InputMonitor {
                 state: Arc::new(Mutex::new(InputState {
                     bindings,
@@ -738,6 +821,67 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn alt_backquote_priority_claims_key_down_repeat_and_release() {
+        let key = super::super::parse_hotkey("Alt+`").unwrap();
+        let mut state = InputState { bindings: vec![key], priority: vec![key], ..InputState::default() };
+        let at = Instant::now();
+        assert!(!state.dispatch_keyboard(0xa4, true, false, at, 123));
+        assert!(state.dispatch_keyboard(0xc0, true, false, at, 123));
+        assert!(state.modifiers().contains(Modifiers::ALT));
+        assert!(state.dispatch_keyboard(0xc0, true, false, at, 123));
+        assert!(state.dispatch_keyboard(0xc0, false, false, at, 123));
+        assert_eq!(presses(&state), vec![key]);
+        assert!(!state.dispatch_keyboard(0xa4, false, false, at, 123));
+        assert!(!state.dispatch_keyboard(0xc0, true, false, at, 123));
+    }
+
+    #[test]
+    fn priority_dispatch_keeps_first_event_after_focus_change_and_ignores_repeat() {
+        let key = super::super::parse_hotkey("K").unwrap();
+        let mut state = InputState { bindings: vec![key], priority: vec![key], ..InputState::default() };
+        let at = Instant::now();
+        assert!(state.dispatch_keyboard(0x4b, true, false, at, 123));
+        assert!(state.dispatch_keyboard(0x4b, true, false, at, 123));
+        assert_eq!(presses(&state), vec![key]);
+        assert!(state.dispatch_keyboard(0x4b, false, false, at, 123));
+        assert!(!state.down[0x4b]);
+        assert!(state.dispatch_keyboard(0x4b, true, false, at, 123));
+        assert_eq!(presses(&state), vec![key, key]);
+    }
+
+    #[test]
+    fn priority_claims_only_matching_physical_keys_and_pairs_releases() {
+        let key = super::super::parse_hotkey("Ctrl+K").unwrap();
+        let mut state = InputState { bindings: vec![key], priority: vec![key], ..InputState::default() };
+        let at = Instant::now();
+        assert!(!state.claim_keyboard(0x4b, true, false, at));
+        edge(&mut state, 0xa2, true, at, 0);
+        assert!(!state.claim_keyboard(0x4b, true, true, at));
+        assert!(state.claim_keyboard(0x4b, true, false, at));
+        edge(&mut state, 0x4b, true, at, 1);
+        assert!(state.claim_keyboard(0x4b, true, false, at));
+        assert_eq!(presses(&state), vec![key]);
+        state.bindings.clear();
+        state.priority.clear();
+        state.reset();
+        assert!(state.claim_keyboard(0x4b, false, false, at));
+        assert!(!state.claim_keyboard(0x4b, false, false, at));
+        assert!(!state.claim_keyboard(0x4a, true, false, at));
+    }
+
+    #[test]
+    fn priority_does_not_consume_input_during_recording_or_when_unregistered() {
+        let key = super::super::parse_hotkey("K").unwrap();
+        let mut state = InputState { priority: vec![key], ..InputState::default() };
+        let at = Instant::now();
+        assert!(!state.claim_keyboard(0x4b, true, false, at));
+        state.bindings.push(key);
+        state.recording = true;
+        assert!(!state.claim_keyboard(0x4b, true, false, at));
+        assert!(presses(&state).is_empty());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::core::sync::{self, BackendStatus, MergeStats, SyncBackend};
 use crate::services::backends::local_folder::LocalFolderBackend;
 use crate::services::backends::webdav::WebDAVBackend;
 use crate::state::app::AppState;
-use crate::state::sync::{service_label, BackendStatus as UiBackendStatus, SyncState};
+use crate::state::sync::{BackendStatus as UiBackendStatus, SyncState, service_label};
 
 #[derive(Debug, Clone)]
 struct BackendSyncResult {
@@ -30,7 +30,7 @@ struct SyncCycleResult {
     success: bool,
     message: String,
     stats: MergeStats,
-    snapshot_counts: Option<(u32, u32)>,
+    snapshot_counts: Option<u32>,
     did_push: bool,
 }
 
@@ -39,7 +39,8 @@ struct BackendRuntime {
     backend: Arc<dyn SyncBackend>,
     status: BackendStatus,
     status_message: String,
-    last_sync: Option<Instant>,
+    last_sync: Option<chrono::DateTime<chrono::Utc>>,
+    startup_sync_pending: bool,
     is_running: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
     pending_result: Arc<Mutex<Option<BackendSyncResult>>>,
@@ -50,6 +51,7 @@ struct BackendRuntime {
 pub struct SyncPollOutcome {
     pub state_changed: bool,
     pub data_changed: bool,
+    pub cycle_completed: bool,
 }
 
 pub struct GpuiSyncService {
@@ -57,6 +59,7 @@ pub struct GpuiSyncService {
     dirty: Arc<AtomicBool>,
     backends: Vec<BackendRuntime>,
     auto_enabled: bool,
+    sync_on_startup: bool,
     favorites_only: bool,
     include_images: bool,
     compress_images: bool,
@@ -73,21 +76,29 @@ impl GpuiSyncService {
             dirty,
             backends: Vec::new(),
             auto_enabled: settings.sync_auto_enabled,
+            sync_on_startup: settings.sync_on_startup,
             favorites_only: settings.sync_favorites_only,
             include_images: settings.sync_include_images,
             compress_images: settings.sync_compress_images,
             last_message: String::new(),
         };
-        service.reload_from_settings(settings);
+        service.backends = settings
+            .sync_backends
+            .iter()
+            .cloned()
+            .map(|config| Self::build_runtime(config, settings.sync_on_startup))
+            .collect();
         service
     }
 
     pub fn reload_from_settings(&mut self, settings: &AppSettings) {
+        crate::services::poll_loop::wake();
         for runtime in &self.backends {
             runtime.cancel_flag.store(true, Ordering::SeqCst);
         }
 
         self.auto_enabled = settings.sync_auto_enabled;
+        self.sync_on_startup = settings.sync_on_startup;
         self.favorites_only = settings.sync_favorites_only;
         self.include_images = settings.sync_include_images;
         self.compress_images = settings.sync_compress_images;
@@ -95,7 +106,7 @@ impl GpuiSyncService {
             .sync_backends
             .iter()
             .cloned()
-            .map(Self::build_runtime)
+            .map(|config| Self::build_runtime(config, false))
             .collect();
     }
 
@@ -124,7 +135,46 @@ impl GpuiSyncService {
         }
     }
 
-    pub fn poll(&mut self, app: &mut AppState) -> SyncPollOutcome {
+    pub fn set_sync_on_startup(&mut self, enabled: bool) {
+        self.sync_on_startup = enabled;
+        if !enabled {
+            for runtime in &mut self.backends {
+                runtime.startup_sync_pending = false;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let now_utc = chrono::Utc::now();
+        self.backends.iter().filter(|r| r.config.enabled && !r.is_running.load(Ordering::Acquire))
+            .flat_map(|r| {
+                let sync = if self.auto_enabled && r.startup_sync_pending {
+                    Some(now)
+                } else if self.auto_enabled && !self.sync_on_startup {
+                    let interval = Duration::from_secs(r.backend.sync_interval().max(1));
+                    let elapsed = r
+                        .last_sync
+                        .as_ref()
+                        .map(|last| {
+                            now_utc
+                                .signed_duration_since(last.to_owned())
+                                .to_std()
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    Some(now + interval.saturating_sub(elapsed))
+                } else {
+                    None
+                };
+                let status = (r.config.backend_type != "webdav").then(||
+                    r.last_status_check.unwrap_or(now) + Duration::from_secs(30));
+                [sync, status].into_iter().flatten()
+            }).min()
+    }
+
+    pub fn poll(&mut self, app: &mut AppState, windows_visible: bool) -> SyncPollOutcome {
         let previous = app.sync.clone();
         let mut data_changed = false;
 
@@ -139,6 +189,7 @@ impl GpuiSyncService {
                 results.push(result);
             }
         }
+        let cycle_completed = !results.is_empty();
         for result in results {
             data_changed |= self.apply_result(result, app);
         }
@@ -164,7 +215,7 @@ impl GpuiSyncService {
             .backends
             .iter()
             .enumerate()
-            .filter_map(|(index, runtime)| self.should_sync(runtime, dirty).then_some(index))
+            .filter_map(|(index, runtime)| self.should_sync(runtime).then_some(index))
             .collect();
         if !due_indices.is_empty() && dirty {
             self.dirty.store(false, Ordering::SeqCst);
@@ -175,17 +226,26 @@ impl GpuiSyncService {
 
         app.sync = self.snapshot();
         if data_changed {
-            app.reload_items();
-            app.reload_tags();
+            if windows_visible {
+                app.reload_items();
+            } else {
+                app.needs_reload.store(true, Ordering::Release);
+            }
+        }
+
+        if cycle_completed {
+            crate::platform::util::log_process_memory("sync.result_applied");
+            crate::platform::util::request_working_set_trim();
         }
 
         SyncPollOutcome {
             state_changed: previous != app.sync,
             data_changed,
+            cycle_completed,
         }
     }
 
-    fn build_runtime(config: BackendConfig) -> BackendRuntime {
+    fn build_runtime(config: BackendConfig, startup_sync_pending: bool) -> BackendRuntime {
         let backend: Arc<dyn SyncBackend> = match config.backend_type.as_str() {
             "webdav" => Arc::new(WebDAVBackend::new(config.clone())),
             _ => Arc::new(LocalFolderBackend::new(config.clone())),
@@ -195,12 +255,16 @@ impl GpuiSyncService {
         } else {
             backend.check_status()
         };
+        let last_sync = chrono::DateTime::parse_from_rfc3339(&config.last_sync_at)
+            .ok()
+            .map(|timestamp| timestamp.with_timezone(&chrono::Utc));
         BackendRuntime {
             config,
             status_message: status_message(&status),
             backend,
             status,
-            last_sync: None,
+            last_sync,
+            startup_sync_pending,
             is_running: Arc::new(AtomicBool::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             pending_result: Arc::new(Mutex::new(None)),
@@ -208,23 +272,28 @@ impl GpuiSyncService {
         }
     }
 
-    fn should_sync(&self, runtime: &BackendRuntime, dirty: bool) -> bool {
+    fn should_sync(&self, runtime: &BackendRuntime) -> bool {
         if !runtime.config.enabled
             || runtime.is_running.load(Ordering::SeqCst)
             || !self.auto_enabled
         {
             return false;
         }
-        if dirty {
-            return runtime
-                .last_sync
-                .map(|last| last.elapsed() >= Duration::from_secs(5))
-                .unwrap_or(true);
+        if runtime.startup_sync_pending {
+            return true;
+        }
+        if self.sync_on_startup {
+            return false;
         }
         runtime
             .last_sync
+            .as_ref()
             .map(|last| {
-                last.elapsed() >= Duration::from_secs(runtime.backend.sync_interval().max(1))
+                chrono::Utc::now()
+                    .signed_duration_since(last.to_owned())
+                    .to_std()
+                    .unwrap_or_default()
+                    >= Duration::from_secs(runtime.backend.sync_interval().max(1))
             })
             .unwrap_or(true)
     }
@@ -236,7 +305,8 @@ impl GpuiSyncService {
         }
 
         runtime.cancel_flag.store(false, Ordering::SeqCst);
-        runtime.last_sync = Some(Instant::now());
+        runtime.last_sync = Some(chrono::Utc::now());
+        runtime.startup_sync_pending = false;
         runtime.status = BackendStatus::Online;
         runtime.status_message.clear();
 
@@ -251,6 +321,7 @@ impl GpuiSyncService {
         let compress_images = self.compress_images;
 
         std::thread::spawn(move || {
+            let _wake = crate::services::poll_loop::WakeOnDrop;
             let cycle = run_sync_cycle_for_backend(
                 backend.as_ref(),
                 &db,
@@ -269,9 +340,14 @@ impl GpuiSyncService {
     fn apply_result(&mut self, result: BackendSyncResult, app: &mut AppState) -> bool {
         let has_merge = result.cycle.stats.items_added > 0
             || result.cycle.stats.items_updated > 0
-            || result.cycle.stats.items_deleted > 0
-            || result.cycle.stats.tags_added > 0
-            || result.cycle.stats.tags_deleted > 0;
+            || result.cycle.stats.items_deleted > 0;
+        log::info!(
+            "sync backend completed id={} success={} did_push={} message={}",
+            result.backend_id,
+            result.cycle.success,
+            result.cycle.did_push,
+            result.cycle.message,
+        );
         let ui_message = if result.cycle.success {
             result.cycle.message.clone()
         } else {
@@ -293,6 +369,7 @@ impl GpuiSyncService {
         };
 
         if result.cycle.success {
+            runtime.last_sync = Some(chrono::Utc::now());
             runtime.status = BackendStatus::Online;
             runtime.status_message.clear();
             update_backend_sync_metadata(&mut runtime.config, &result.cycle, has_merge);
@@ -309,7 +386,6 @@ impl GpuiSyncService {
         {
             config.last_sync_at = runtime.config.last_sync_at.clone();
             config.last_item_count = runtime.config.last_item_count;
-            config.last_tag_count = runtime.config.last_tag_count;
             app.settings.save();
         }
 
@@ -339,6 +415,7 @@ impl GpuiSyncService {
                 })
                 .collect(),
             auto_enabled: self.auto_enabled,
+            on_startup: self.sync_on_startup,
             favorites_only: self.favorites_only,
             include_images: self.include_images,
             compress_images: self.compress_images,
@@ -350,13 +427,12 @@ impl GpuiSyncService {
 fn update_backend_sync_metadata(
     config: &mut BackendConfig,
     cycle: &SyncCycleResult,
-    has_merge: bool,
+    _has_merge: bool,
 ) {
-    if let Some((items, tags)) = cycle.snapshot_counts {
+    if let Some(items) = cycle.snapshot_counts {
         config.last_item_count = items;
-        config.last_tag_count = tags;
     }
-    if has_merge || cycle.did_push {
+    if cycle.success {
         config.last_sync_at = chrono::Utc::now().to_rfc3339();
     }
 }
@@ -602,7 +678,7 @@ fn run_sync_cycle_attempt(
         Vec::new()
     };
 
-    let snapshot_counts = (payload.items.len() as u32, payload.tags.len() as u32);
+    let snapshot_counts = payload.items.len() as u32;
 
     if include_images {
         match upload_prepared_images(backend, image_blobs) {
@@ -656,10 +732,7 @@ fn run_sync_cycle_attempt(
     }
     let _ = backend.post_push_cleanup();
 
-    let mut msg = format!(
-        "Sync complete: {} items, {} tags",
-        snapshot_counts.0, snapshot_counts.1
-    );
+    let mut msg = format!("Sync complete: {} items", snapshot_counts);
     if images_downloaded > 0 || images_uploaded > 0 {
         msg.push_str(&format!(
             ", images: down {images_downloaded} up {images_uploaded}"
@@ -909,6 +982,106 @@ mod tests {
     use std::collections::HashMap as StdHashMap;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn scheduler_sleeps_without_backends_and_uses_real_due_times() {
+        let mut service = GpuiSyncService {
+            db: Arc::new(Mutex::new(Database::open(":memory:").unwrap())),
+            dirty: Arc::new(AtomicBool::new(false)), backends: Vec::new(),
+            auto_enabled: true, sync_on_startup: false, favorites_only: false, include_images: false,
+            compress_images: false, last_message: String::new(),
+        };
+        assert!(service.next_deadline().is_none());
+        let config = serde_json::from_value(serde_json::json!({
+            "id": "schedule", "enabled": true, "backend_type": "local_folder",
+            "name": "schedule", "folder_path": "", "device_name": "test",
+            "sync_interval_secs": 60
+        })).unwrap();
+        let now = Instant::now();
+        let now_utc = chrono::Utc::now();
+        let mut runtime = GpuiSyncService::build_runtime(config, false);
+        runtime.last_sync = Some(now_utc - chrono::Duration::seconds(10));
+        runtime.last_status_check = Some(now);
+        service.backends.push(runtime);
+        assert_eq!(service.next_deadline(), Some(now + Duration::from_secs(30)));
+        service.dirty.store(true, Ordering::Release);
+        assert_eq!(service.next_deadline(), Some(now + Duration::from_secs(30)));
+        service.backends[0].is_running.store(true, Ordering::Release);
+        assert!(service.next_deadline().is_none());
+        service.backends[0].is_running.store(false, Ordering::Release);
+        service.backends[0].config.enabled = false;
+        assert!(service.next_deadline().is_none());
+    }
+
+    #[test]
+    fn restored_sync_timestamp_obeys_interval_even_when_dirty() {
+        let config = serde_json::from_value(serde_json::json!({
+            "id": "schedule", "enabled": true, "backend_type": "local_folder",
+            "name": "schedule", "folder_path": "", "device_name": "test",
+            "last_sync_at": chrono::Utc::now().to_rfc3339(),
+            "sync_interval_secs": 1800
+        })).unwrap();
+        let runtime = GpuiSyncService::build_runtime(config, false);
+        let service = GpuiSyncService {
+            db: Arc::new(Mutex::new(Database::open(":memory:").unwrap())),
+            dirty: Arc::new(AtomicBool::new(true)),
+            backends: vec![runtime],
+            auto_enabled: true,
+            sync_on_startup: false,
+            favorites_only: false,
+            include_images: false,
+            compress_images: false,
+            last_message: String::new(),
+        };
+        assert!(!service.should_sync(&service.backends[0]));
+    }
+
+    #[test]
+    fn startup_sync_option_queues_one_startup_cycle() {
+        let config = serde_json::from_value(serde_json::json!({
+            "id": "schedule", "enabled": true, "backend_type": "local_folder",
+            "name": "schedule", "folder_path": "", "device_name": "test",
+            "last_sync_at": chrono::Utc::now().to_rfc3339(),
+            "sync_interval_secs": 1800
+        })).unwrap();
+        let runtime = GpuiSyncService::build_runtime(config, true);
+        let service = GpuiSyncService {
+            db: Arc::new(Mutex::new(Database::open(":memory:").unwrap())),
+            dirty: Arc::new(AtomicBool::new(false)),
+            backends: vec![runtime],
+            auto_enabled: true,
+            sync_on_startup: true,
+            favorites_only: false,
+            include_images: false,
+            compress_images: false,
+            last_message: String::new(),
+        };
+        assert!(service.should_sync(&service.backends[0]));
+    }
+
+    #[test]
+    fn startup_only_mode_does_not_run_interval_sync_after_startup_cycle() {
+        let config = serde_json::from_value(serde_json::json!({
+            "id": "schedule", "enabled": true, "backend_type": "local_folder",
+            "name": "schedule", "folder_path": "", "device_name": "test",
+            "sync_interval_secs": 1800
+        })).unwrap();
+        let mut runtime = GpuiSyncService::build_runtime(config, true);
+        runtime.startup_sync_pending = false;
+        runtime.last_sync = Some(chrono::Utc::now() - chrono::Duration::days(3));
+        let service = GpuiSyncService {
+            db: Arc::new(Mutex::new(Database::open(":memory:").unwrap())),
+            dirty: Arc::new(AtomicBool::new(true)),
+            backends: vec![runtime],
+            auto_enabled: true,
+            sync_on_startup: true,
+            favorites_only: false,
+            include_images: false,
+            compress_images: false,
+            last_message: String::new(),
+        };
+        assert!(!service.should_sync(&service.backends[0]));
+    }
+
     struct MemoryBackend {
         payload: SyncPayload,
         pushes: AtomicUsize,
@@ -1121,7 +1294,6 @@ mod tests {
             is_favorite: true,
             note: String::new(),
             size: 20,
-            tags: vec![],
             meta_type: String::new(),
             image_width: 0,
             image_height: 0,
@@ -1146,7 +1318,7 @@ mod tests {
         );
 
         assert!(result.success);
-        assert_eq!(result.snapshot_counts, Some((1, 0)));
+        assert_eq!(result.snapshot_counts, Some(1));
         assert!(!result.did_push);
         assert_eq!(backend.pushes.load(Ordering::SeqCst), 0);
     }
@@ -1188,7 +1360,7 @@ mod tests {
 
         assert!(result.success);
         assert!(result.did_push);
-        assert_eq!(result.snapshot_counts, Some((1, 0)));
+        assert_eq!(result.snapshot_counts, Some(1));
 
         let pushed = backend
             .pushed
@@ -1203,9 +1375,11 @@ mod tests {
 
         let blobs = backend.blobs.lock().expect("blob lock");
         assert!(blobs.contains_key(&image_item.image_blob));
-        assert!(blobs
-            .keys()
-            .all(|name| !name.starts_with("0000000000002222")));
+        assert!(
+            blobs
+                .keys()
+                .all(|name| !name.starts_with("0000000000002222"))
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1276,15 +1450,12 @@ mod tests {
                 is_favorite: false,
                 note: String::new(),
                 size: 0,
-                tags: vec![],
                 meta_type: String::new(),
                 image_width: 32,
                 image_height: 32,
                 image_blob: "000000000000beef.jpg".into(),
             }],
-            tags: vec![],
             deleted_items: vec![],
-            deleted_tags: vec![],
             unfavorited_items: vec![],
         };
         let backend = RecordingDownloadBackend {
@@ -1329,7 +1500,6 @@ mod tests {
             is_favorite: false,
             note: String::new(),
             size: 12,
-            tags: vec![],
             meta_type: String::new(),
             image_width: 0,
             image_height: 0,
@@ -1351,15 +1521,12 @@ mod tests {
                 is_favorite: false,
                 note: String::new(),
                 size: 12,
-                tags: vec![],
                 meta_type: String::new(),
                 image_width: 0,
                 image_height: 0,
                 image_blob: String::new(),
             }],
-            tags: vec![],
             deleted_items: vec![],
-            deleted_tags: vec![],
             unfavorited_items: vec![],
         };
         let backend = MemoryBackend {
@@ -1390,9 +1557,7 @@ mod tests {
             device_name: "remote-device".into(),
             synced_at: "2026-07-20T08:00:00Z".into(),
             items: vec![],
-            tags: vec![],
             deleted_items: vec![],
-            deleted_tags: vec![],
             unfavorited_items: vec![],
         };
         let backend = MemoryBackend {
@@ -1416,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_sync_refreshes_counts_without_refreshing_timestamp() {
+    fn unchanged_sync_refreshes_counts_and_timestamp() {
         let mut config = BackendConfig {
             id: "backend".into(),
             enabled: true,
@@ -1426,7 +1591,6 @@ mod tests {
             device_name: String::new(),
             last_sync_at: "2026-06-09T08:00:00Z".into(),
             last_item_count: 6,
-            last_tag_count: 0,
             sync_interval_secs: Some(60),
             webdav_url: String::new(),
             webdav_root_url: String::new(),
@@ -1438,15 +1602,18 @@ mod tests {
             success: true,
             message: "Up to date".into(),
             stats: MergeStats::default(),
-            snapshot_counts: Some((7, 2)),
+            snapshot_counts: Some(7),
             did_push: false,
         };
 
         update_backend_sync_metadata(&mut config, &result, false);
 
         assert_eq!(config.last_item_count, 7);
-        assert_eq!(config.last_tag_count, 2);
-        assert_eq!(config.last_sync_at, "2026-06-09T08:00:00Z");
+        let synced_at = chrono::DateTime::parse_from_rfc3339(&config.last_sync_at).unwrap();
+        assert!(
+            (chrono::Utc::now() - synced_at.with_timezone(&chrono::Utc))
+                < chrono::Duration::seconds(2)
+        );
     }
 
     #[test]

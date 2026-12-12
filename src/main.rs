@@ -21,7 +21,7 @@ mod services;
 // Root view lives in ui::root — use that instead of inline ClippiApp
 use core::settings::AppSettings;
 use state::app::AppState;
-use ui::quick_paste::{quick_window_height, QuickPasteView, QUICK_WINDOW_WIDTH};
+use ui::quick_paste::{quick_window_size, QuickPasteView};
 use ui::root::RootView;
 use ui::window_manager::WindowManager;
 
@@ -45,18 +45,21 @@ fn is_restart() -> bool {
     std::env::args().any(|arg| arg == "--restart")
 }
 
-fn ensure_single_instance() -> bool {
-    // Bind a TCP port and leak the listener so the port stays held for the
-    // entire process lifetime.  Without the leak the listener is dropped
-    // immediately after is_ok(), the OS reclaims the port, and the next
-    // instance can bind it — defeating the single-instance guard.
-    match std::net::TcpListener::bind("127.0.0.1:19876") {
-        Ok(listener) => {
-            Box::leak(Box::new(listener));
-            true
-        }
-        Err(_) => false,
+fn launch_error(message: &str) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = "Clippi".encode_utf16().chain(Some(0)).collect();
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
+    #[cfg(not(target_os = "windows"))]
+    eprintln!("{message}");
 }
 
 fn init_logging() {
@@ -105,6 +108,10 @@ fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("Panic: {info}");
+        log::error!(
+            "Panic backtrace: {}",
+            std::backtrace::Backtrace::force_capture()
+        );
         default_hook(info);
     }));
 }
@@ -118,7 +125,7 @@ enum DeferredStartupAction {
     ReleaseMemory,
 }
 
-fn deferred_startup_actions(silent_start: bool, _auto_check: bool) -> Vec<DeferredStartupAction> {
+fn deferred_startup_actions(silent_start: bool) -> Vec<DeferredStartupAction> {
     let mut actions = vec![DeferredStartupAction::InitializeHotkey];
     if silent_start {
         actions.push(DeferredStartupAction::ReleaseMemory);
@@ -241,10 +248,11 @@ fn log_startup_data_shape(cx: &mut App, state: &Entity<AppState>) {
     };
     let keyword_scan_limit = query_limit.saturating_mul(8).clamp(1_000, 10_000);
     log::info!(
-        "startup: data db=\"{}\" db_bytes={} history_rows={} max_items={} card_height_mode={} auto_detect_links={} search_favorites_first={} source_app_filter={} quick_hotkey_enabled={} query_limit={} keyword_scan_limit={}",
+        "startup: data db=\"{}\" db_bytes={} history_rows={} loaded_history_rows={} max_items={} card_height_mode={} auto_detect_links={} search_favorites_first={} source_app_filter={} quick_hotkey_enabled={} query_limit={} keyword_scan_limit={}",
         db_path.display(),
         db_bytes,
         history_rows,
+        app.items.len(),
         settings.max_items,
         settings.card_height_mode,
         settings.auto_detect_links,
@@ -258,6 +266,21 @@ fn log_startup_data_shape(cx: &mut App, state: &Entity<AppState>) {
 
 fn main() {
     let _ = STARTUP_AT.set(std::time::Instant::now());
+    let launch_target = match core::launch::parse(std::env::args().skip(1)) {
+        Ok(target) => target,
+        Err(error) => {
+            launch_error(&error);
+            return;
+        }
+    };
+    match platform::launch::start_or_forward(launch_target.clone(), is_restart()) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            launch_error(&error);
+            return;
+        }
+    }
     // --- Detect portable mode before loading any settings (so config/log paths ---
     // --- are resolved correctly). Must run before init_logging() and ---
     // --- AppSettings::load(). ---
@@ -284,19 +307,12 @@ fn main() {
             .unwrap_or_default()
     );
 
-    // --restart: 跳过单实例检测（旧进程 TCP 端口尚未被 OS 回收）
-    // Below init_logging() so a rejected launch still leaves a line in the log.
-    if !is_restart() && !ensure_single_instance() {
-        log::warn!("Another instance already holds the single-instance port; exiting");
-        return;
-    }
-
     // Clean up leftover temp files from previous updates.
-    crate::services::updater::cleanup_temp();
 
     log::info!("Starting Clippi (GPUI experiment)");
+    platform::util::log_process_memory("startup.before_gpui");
 
-    Application::new().with_assets(ui::assets::PickerAssets).run(|cx: &mut App| {
+    Application::new().with_assets(ui::assets::PickerAssets).run(move |cx: &mut App| {
         cx.on_app_quit(|_| {
             if !crate::services::usage_touch::flush() {
                 log::warn!("Quitting before all usage timestamps could be saved");
@@ -304,6 +320,7 @@ fn main() {
             async {}
         }).detach();
         gpui_component::init(cx);
+        platform::util::log_process_memory("startup.after_gpui_init");
         // --- iconfont.ttf has an 'm' glyph added (mapped to first icon ---
         // --- glyph) because GPUI's load_family skips any font without ---
         // --- glyph_for_char('m') — icon-only fonts would be silently ---
@@ -367,12 +384,7 @@ fn main() {
         if settings.auto_start {
             core::settings::sync_auto_start_path();
         }
-        let effective_language = if settings.language.is_empty() {
-            core::settings::detect_system_language()
-        } else {
-            settings.language.clone()
-        };
-        ui::i18n::set_language(&effective_language);
+        gpui_component::set_locale("zh-CN");
 
         // --- Warn if Accessibility permission is missing on macOS — ---
         // --- required for CGEventPost to HID (Cmd+V paste simulation). ---
@@ -414,11 +426,14 @@ fn main() {
 
         // Calculate initial position (physical pixels) and size (logical pixels)
         // before the settings are moved into AppState.
-        let initial_phys_pos = core::frontend::calculate_initial_position(&settings);
-        #[cfg(not(target_os = "windows"))]
-        let _ = &initial_phys_pos; // used only in the Windows cfg block below
         let (initial_logical_w, initial_logical_h) =
             core::frontend::effective_window_size(&settings);
+        let initial_phys_pos = core::frontend::calculate_initial_position(
+            &settings,
+            (initial_logical_w, initial_logical_h),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let _ = &initial_phys_pos; // used only in the Windows cfg block below
 
         // --- Set window_bounds on all platforms so the window is created at the ---
         // --- correct size from the start — avoids a one-frame flash at default ---
@@ -456,8 +471,8 @@ fn main() {
                 px(core::frontend::MIN_WINDOW_WIDTH),
                 px(core::frontend::MIN_WINDOW_HEIGHT),
             )),
-            show: !settings.silent_start,
-            focus: !settings.silent_start,
+            show: !settings.silent_start && launch_target.is_none(),
+            focus: !settings.silent_start && launch_target.is_none(),
             ..Default::default()
         };
 
@@ -470,13 +485,15 @@ fn main() {
                         platform::window_frame::install(wh.hwnd.get());
                     }
                 }
-                let silent_start = settings.silent_start;
-                let auto_check = settings.auto_check_updates;
-                let state = cx.new(|_cx| AppState::new(settings));
+                let silent_start = settings.silent_start || launch_target.is_some();
+                let state = cx.new(|_cx| AppState::new(settings, !silent_start));
                 log_startup_data_shape(cx, &state);
                 log::info!("startup: state ready at +{}ms", startup_ms());
+                platform::util::log_process_memory("startup.state_ready");
                 let window_manager = cx.new(|cx| WindowManager::new(state.clone(), cx));
+                if launch_target.is_some() { window_manager.update(cx, |wm, _| wm.set_initially_hidden()); }
                 log::info!("startup: window manager ready at +{}ms", startup_ms());
+                platform::util::log_process_memory("startup.window_manager_ready");
 
                 // --- ── Store raw window handle + set initial position/size ── ---
                 #[cfg(target_os = "windows")]
@@ -615,47 +632,33 @@ fn main() {
                 let view =
                     cx.new(|cx| RootView::new(window, state.clone(), window_manager.clone(), cx));
 
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                if let Err(error) = ui::sidebar_window::open(window, view.read(cx).sidebar(), window_manager.clone(), cx) {
-                    log::error!("Failed to create tag sidebar window: {error}");
-                }
-
-                let quick_h = quick_window_height(state.read(cx));
+                let (quick_w, quick_h) = quick_window_size(state.read(cx));
 
                 let quick_options = WindowOptions {
                     window_background: WindowBackgroundAppearance::Transparent,
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Clippi Quick Paste".into()),
+                        title: Some("Clippi 收藏面板".into()),
                         appears_transparent: true,
                         ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         Bounds::centered(
                             None,
-                            size(px(QUICK_WINDOW_WIDTH), px(quick_h)),
+                            size(px(quick_w), px(quick_h)),
                             cx,
                         )
                         .origin,
-                        size(px(QUICK_WINDOW_WIDTH), px(quick_h)),
+                        size(px(quick_w), px(quick_h)),
                     ))),
-                    // The popup is not user-resizable and WindowManager applies
-                    // its exact client size whenever it is shown. On Windows,
-                    // GPUI 0.2.2 calculates the minimum outer size with a cached
-                    // non-client border offset. That offset can still belong to
-                    // the previous (larger) DPI while moving between monitors,
-                    // which clamps the window a few physical pixels too wide.
-                    #[cfg(target_os = "windows")]
-                    window_min_size: None,
-                    #[cfg(not(target_os = "windows"))]
                     window_min_size: Some(size(
-                        px(QUICK_WINDOW_WIDTH),
-                        px(ui::quick_paste::calc_quick_window_height(false, false, false)),
+                        px(core::settings::FAVORITES_MIN_WIDTH),
+                        px(core::settings::FAVORITES_MIN_HEIGHT),
                     )),
                     show: false,
                     focus: false,
                     kind: WindowKind::PopUp,
-                    is_movable: false,
-                    is_resizable: false,
+                    is_movable: true,
+                    is_resizable: true,
                     is_minimizable: false,
                     ..Default::default()
                 };
@@ -703,11 +706,17 @@ fn main() {
                     log::error!("Failed to create quick paste window: {err}");
                 }
                 log::info!("startup: quick window ready at +{}ms", startup_ms());
+                platform::util::log_process_memory("startup.quick_window_ready");
+                match ui::station_windows::StationWindows::create(state.clone(), window_manager.clone(), cx) {
+                    Ok(windows) => window_manager.update(cx, |wm, _| wm.set_station_windows(windows)),
+                    Err(error) => log::error!("Failed to create file station windows: {error}"),
+                }
+                platform::util::log_process_memory("startup.station_windows_ready");
 
                 // Defer startup actions until GPUI has completed the first render.
                 // Hotkey registration must happen on every desktop platform after
                 // the input pipeline and native window handle are ready.
-                for action in deferred_startup_actions(silent_start, auto_check) {
+                for action in deferred_startup_actions(silent_start) {
                     let wm = window_manager.clone();
                     cx.defer(move |cx| match action {
                         DeferredStartupAction::InitializeHotkey => {
@@ -737,6 +746,7 @@ fn main() {
                 });
 
                 log::info!("startup: main view ready at +{}ms", startup_ms());
+                platform::util::log_process_memory("startup.main_view_ready");
                 cx.new(|cx| gpui_component::Root::new(view, window, cx))
             },
         )
@@ -767,23 +777,18 @@ mod tests {
 
     #[test]
     fn startup_always_initializes_hotkey_after_window_setup() {
-        // When silent_start is false, no auto_check: only InitializeHotkey.
+        // When silent_start is false: only InitializeHotkey.
         assert_eq!(
-            deferred_startup_actions(false, false),
+            deferred_startup_actions(false),
             vec![DeferredStartupAction::InitializeHotkey]
         );
-        // When silent_start is true, no auto_check: ReleaseMemory follows.
+        // When silent_start is true: ReleaseMemory follows.
         assert_eq!(
-            deferred_startup_actions(true, false),
+            deferred_startup_actions(true),
             vec![
                 DeferredStartupAction::InitializeHotkey,
                 DeferredStartupAction::ReleaseMemory,
             ]
-        );
-        // Auto update checks are scheduled by WindowManager's update poller.
-        assert_eq!(
-            deferred_startup_actions(false, true),
-            vec![DeferredStartupAction::InitializeHotkey]
         );
     }
 }

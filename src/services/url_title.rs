@@ -43,11 +43,12 @@ pub(super) fn title_needs_refresh(title: Option<&str>) -> bool {
 }
 
 /// HTTP GET `url`, read the first 64 KB of HTML, and extract the `<title>`.
-fn fetch_page_title(url: &str) -> Option<String> {
+pub(crate) fn fetch_page_title(url: &str) -> Option<String> {
     let url = normalize_http_url(url)?;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(10))
+        .timeout(Duration::from_secs(8))
         .build();
 
     let response = agent

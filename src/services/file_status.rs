@@ -52,6 +52,7 @@ pub fn cached_path_status(path: &str) -> Option<PathStatus> {
     drop(cache);
 
     std::thread::spawn(move || {
+            let _wake = crate::services::poll_loop::WakeOnDrop;
         let status = crate::core::cache_cleanup::probe_path_status(&path);
         let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
         if cache.entries.len() >= MAX_CACHE_ENTRIES && !cache.entries.contains_key(&path) {

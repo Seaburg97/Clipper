@@ -25,7 +25,6 @@ mod data;
 mod general;
 pub mod hotkey;
 mod sync;
-mod version;
 
 const TAB_ANIM_DURATION: Duration = Duration::from_millis(160);
 
@@ -48,9 +47,6 @@ use crate::ui::window_manager::WindowManager;
 pub enum SettingsEvent {
     /// User clicked the back button — return to clipboard view.
     Back,
-    /// Active tab changed — RootView should clear update toast when
-    /// switching to the version tab (index 5).
-    TabChanged(usize),
     /// Theme setting changed — RootView should rebuild its ClippiTheme.
     ThemeChanged,
     ClipboardSettingsChanged {
@@ -88,7 +84,6 @@ pub struct SettingsPanel {
     tab_transition_started: Option<Instant>,
     backend_panel: Entity<AddBackendPanel>,
     /// Whether the latest hotkeys popup is open.
-    pub latest_hotkeys_popup_open: bool,
     /// Application list popup visibility (hotkey blacklist / paste shortcuts / clipboard blacklist).
     pub hotkey_blacklist_popup_open: bool,
     pub paste_shortcuts_popup_open: bool,
@@ -110,6 +105,8 @@ pub struct SettingsPanel {
     editing_max_items: bool,
     /// Input entity for the max-items editor (created once in constructor).
     max_items_input: Entity<InputState>,
+    #[cfg(target_os = "windows")]
+    favorites_quicker_action_input: Entity<InputState>,
     /// Pending async file dialog for changing the database path.
     _db_path_dialog_task: Option<Task<()>>,
     local_backup_busy: bool,
@@ -159,14 +156,13 @@ pub struct SettingsPanel {
     font_picker_scroll_frames: u8,
 }
 
-fn tab_names() -> [&'static str; 6] {
+fn tab_names() -> [&'static str; 5] {
     [
         I18nKey::TabGeneral.text(),
         I18nKey::TabClipboard.text(),
         I18nKey::TabHotkey.text(),
         I18nKey::TabData.text(),
         I18nKey::TabSync.text(),
-        I18nKey::TabVersion.text(),
     ]
 }
 
@@ -185,6 +181,11 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let max_items_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
+        #[cfg(target_os = "windows")]
+        let favorites_quicker_action_input = {
+            let action_id = state.read(cx).settings.favorites_quicker_action_id.clone();
+            cx.new(|cx| InputState::new(window, cx).default_value(action_id))
+        };
         let retention_days_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
         let backend_panel =
             cx.new(|cx| AddBackendPanel::new(window_manager.clone(), theme.clone(), window, cx));
@@ -238,7 +239,6 @@ impl SettingsPanel {
             tab_transition_started: None,
             focus_handle: cx.focus_handle(),
             backend_panel,
-            latest_hotkeys_popup_open: false,
             hotkey_blacklist_popup_open: false,
             paste_shortcuts_popup_open: false,
             app_blacklist_popup_open: false,
@@ -252,6 +252,8 @@ impl SettingsPanel {
             delete_backend_confirm_started: None,
             editing_max_items: false,
             max_items_input,
+            #[cfg(target_os = "windows")]
+            favorites_quicker_action_input,
             _db_path_dialog_task: None,
             local_backup_busy: false,
             local_backup_dialog: None,
@@ -305,7 +307,6 @@ impl SettingsPanel {
             || self.app_blacklist_popup_open
             || self.hotkey_blacklist_popup_open
             || self.paste_shortcuts_popup_open
-            || self.latest_hotkeys_popup_open
     }
 
     pub fn close_app_list_popups(&mut self) {
@@ -320,21 +321,18 @@ impl SettingsPanel {
     pub fn toggle_hotkey_blacklist_popup(&mut self) {
         let open = !self.hotkey_blacklist_popup_open;
         self.close_app_list_popups();
-        self.latest_hotkeys_popup_open = false;
         self.hotkey_blacklist_popup_open = open;
     }
 
     pub fn toggle_paste_shortcuts_popup(&mut self) {
         let open = !self.paste_shortcuts_popup_open;
         self.close_app_list_popups();
-        self.latest_hotkeys_popup_open = false;
         self.paste_shortcuts_popup_open = open;
     }
 
     pub fn toggle_app_blacklist_popup(&mut self) {
         let open = !self.app_blacklist_popup_open;
         self.close_app_list_popups();
-        self.latest_hotkeys_popup_open = false;
         self.app_blacklist_popup_open = open;
     }
 
@@ -641,9 +639,7 @@ impl Render for SettingsPanel {
                                 this.update(cx, |panel, cx| {
                                     panel.set_active_tab(i);
                                     panel.close_app_list_popups();
-                                    panel.latest_hotkeys_popup_open = false;
                                     panel.font_picker_open = false;
-                                    cx.emit(SettingsEvent::TabChanged(i));
                                     cx.notify();
                                 });
                             })
@@ -711,9 +707,7 @@ impl Render for SettingsPanel {
                                                 4 => self
                                                     .render_sync_tab(window, cx)
                                                     .into_any_element(),
-                                                5 => self
-                                                    .render_version_tab(window, cx)
-                                                    .into_any_element(),
+
                                                 _ => div().into_any_element(),
                                             }),
                                     ),
@@ -775,27 +769,10 @@ impl SettingsPanel {
     /// A group holding a single row is self-evident, so it is rendered without a
     /// title (the row's own label already names it).
     pub(crate) fn settings_group(&self, title: &str, rows: Vec<AnyElement>) -> impl IntoElement {
-        self.settings_group_with(title, rows, false)
+        self.settings_group_with(title, rows)
     }
 
-    /// Like [`Self::settings_group`], but the group stretches to fill the height
-    /// left over by its parent. Used by the version tab, where the release-notes
-    /// area is the only part that scrolls — so the page itself never scrolls and
-    /// there is just one scrollbar.
-    pub(crate) fn settings_group_fill(
-        &self,
-        title: &str,
-        rows: Vec<AnyElement>,
-    ) -> impl IntoElement {
-        self.settings_group_with(title, rows, true)
-    }
-
-    fn settings_group_with(
-        &self,
-        title: &str,
-        rows: Vec<AnyElement>,
-        stretch: bool,
-    ) -> impl IntoElement {
+    fn settings_group_with(&self, title: &str, rows: Vec<AnyElement>) -> impl IntoElement {
         let theme = &self.theme;
         let divider = theme.divider;
         let text_3 = theme.text_3;
@@ -808,8 +785,7 @@ impl SettingsPanel {
             .border_color(divider)
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .when(stretch, |card| card.flex_1().min_h(px(0.)));
+            .overflow_hidden();
         for (i, row) in rows.into_iter().enumerate() {
             if i > 0 {
                 // Inset hairline: separates rows without boxing each of them.
@@ -822,7 +798,6 @@ impl SettingsPanel {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .when(stretch, |group| group.flex_1().min_h(px(0.)))
             .when(show_title, |group| {
                 group.child(
                     div()
@@ -1275,7 +1250,6 @@ impl SettingsPanel {
             self.available_fonts = Some(Rc::new(crate::ui::font::available_families(cx)));
         }
         self.close_app_list_popups();
-        self.latest_hotkeys_popup_open = false;
         self.config_sync_menu_open = false;
         self.font_picker_open = true;
         self.font_picker_scroll_frames = 4;

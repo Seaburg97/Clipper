@@ -54,7 +54,6 @@ pub struct EditPanel {
     is_new: bool,
     preview_generation: u64,
     theme: ClippiTheme,
-    last_lang_version: u64,
     /// 编辑器区域占内容区的比例（0.0~1.0），默认 0.5 各占一半
     split_ratio: f32,
     /// 正在拖拽分隔手柄时的鼠标起始 Y 坐标（窗口坐标）
@@ -137,7 +136,6 @@ impl EditPanel {
             is_new: false,
             preview_generation: 0,
             theme,
-            last_lang_version: crate::core::i18n::lang_version(),
             split_ratio: 0.5,
             split_dragging: None,
             split_drag_start_ratio: 0.5,
@@ -464,21 +462,6 @@ impl EditPanel {
 
 impl Render for EditPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 语言切换时刷新 InputState placeholder
-        let current = crate::core::i18n::lang_version();
-        if self.last_lang_version != current {
-            self.last_lang_version = current;
-            self.content_input.update(cx, |state, cx| {
-                state.set_placeholder(I18nKey::EditContentPlaceholder.text(), window, cx);
-            });
-            self.find_input.update(cx, |state, cx| {
-                state.set_placeholder(I18nKey::EditFindPlaceholder.text(), window, cx);
-            });
-            self.replace_input.update(cx, |state, cx| {
-                state.set_placeholder(I18nKey::EditReplacePlaceholder.text(), window, cx);
-            });
-        }
-
         // The panel is dropped from the tree while another view is active, so a
         // cancel/close is invisible here — `edit_session` (not the item id) is
         // what tells us a fresh session must be loaded into the input.

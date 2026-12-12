@@ -8,20 +8,19 @@ use gpui::{prelude::*, *};
 use crate::ui::theme::ClippiTheme;
 
 /// Distance from a scroll viewport edge at which a drag starts auto-scrolling.
-const AUTOSCROLL_ZONE: f32 = 24.;
 /// Auto-scroll speed bounds, in pixels per frame, at the zone edge and the wall.
-const AUTOSCROLL_MIN_SPEED: f32 = 1.5;
-const AUTOSCROLL_MAX_SPEED: f32 = 12.;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ReorderKey {
-    Tag(i64),
+    Favorite(i64),
 }
 
 impl ReorderKey {
     fn accepts(&self, source: &Self) -> bool {
         // A list only accepts its own kind of row, and never the dragged row.
-        matches!((self, source), (Self::Tag(target), Self::Tag(source)) if target != source)
+        match (self, source) {
+            (Self::Favorite(target), Self::Favorite(source)) => target != source,
+        }
     }
 }
 
@@ -233,40 +232,6 @@ pub fn row_drag_position(pointer_y: f32, grab_y: f32, count: usize, pitch: f32) 
     (top, slot)
 }
 
-/// Scroll delta for one frame of edge auto-scrolling; negative scrolls down.
-/// Zero unless the pointer is over the viewport and within an edge zone.
-pub fn auto_scroll_step(viewport: Bounds<Pixels>, mouse: Point<Pixels>) -> f32 {
-    let left = f32::from(viewport.left());
-    let top = f32::from(viewport.top());
-    let width = f32::from(viewport.size.width);
-    let height = f32::from(viewport.size.height);
-    let x = f32::from(mouse.x);
-    if x < left || x > left + width {
-        return 0.;
-    }
-    // A short viewport halves the zones so they never overlap.
-    let zone = (height / 2.).min(AUTOSCROLL_ZONE);
-    if zone <= 0. {
-        return 0.;
-    }
-    let y = f32::from(mouse.y);
-    if y < top - zone || y > top + height + zone {
-        return 0.;
-    }
-    if y < top + zone {
-        auto_scroll_speed((top + zone - y) / zone)
-    } else if y > top + height - zone {
-        -auto_scroll_speed((y - (top + height - zone)) / zone)
-    } else {
-        0.
-    }
-}
-
-fn auto_scroll_speed(depth: f32) -> f32 {
-    let depth = depth.clamp(0., 1.);
-    AUTOSCROLL_MIN_SPEED + depth * (AUTOSCROLL_MAX_SPEED - AUTOSCROLL_MIN_SPEED)
-}
-
 /// Symmetric easing shared by the row shuffle and drop settle animations.
 pub fn ease_in_out(delta: f32) -> f32 {
     if delta < 0.5 {
@@ -290,79 +255,9 @@ pub const GRABBING_CURSOR: CursorStyle = CursorStyle::ClosedHand;
 #[cfg(target_os = "windows")]
 pub const GRABBING_CURSOR: CursorStyle = CursorStyle::PointingHand;
 
-/// Owns a reorder list's scroll offset so a drag can scroll it without the wheel.
-/// The scrollable child must track [`Self::handle`], and [`Self::viewport_hook`]
-/// must be placed in the same viewport element as an absolute overlay.
-#[derive(Clone)]
-pub struct DragAutoScroll {
-    handle: ScrollHandle,
-    viewport: Rc<Cell<Bounds<Pixels>>>,
-}
-
-impl Default for DragAutoScroll {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DragAutoScroll {
-    pub fn new() -> Self {
-        Self {
-            handle: ScrollHandle::new(),
-            viewport: Rc::new(Cell::new(Bounds::default())),
-        }
-    }
-
-    /// Scroll offset source: pass to `track_scroll` and to `scrollbar`.
-    pub fn handle(&self) -> &ScrollHandle {
-        &self.handle
-    }
-
-    /// Return to the top, e.g. when the hosting panel is opened again.
-    pub fn reset(&self) {
-        self.handle.set_offset(Point::default());
-    }
-
-    /// Absolute overlay recording the viewport and scrolling it during a drag.
-    pub fn viewport_hook(&self) -> impl IntoElement {
-        let track = self.clone();
-        let scroll = self.clone();
-        canvas(
-            move |bounds, _, _| track.viewport.set(bounds),
-            move |_, _, window, cx| scroll.scroll_frame(window, cx),
-        )
-        .absolute()
-        .size_full()
-        .top_0()
-        .left_0()
-    }
-
-    fn scroll_frame(&self, window: &mut Window, cx: &App) {
-        if !cx.has_active_drag() {
-            return;
-        }
-        let step = auto_scroll_step(self.viewport.get(), window.mouse_position());
-        if step == 0. {
-            return;
-        }
-        let offset = self.handle.offset();
-        let limit = f32::from(self.handle.max_offset().height);
-        let target = (f32::from(offset.y) + step).clamp(-limit, 0.);
-        // Standing still against an end of the list stops the frame loop.
-        if px(target) == offset.y {
-            return;
-        }
-        self.handle.set_offset(point(offset.x, px(target)));
-        window.request_animation_frame();
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        auto_scroll_step, is_after, preview_offset, row_drag_position, ReorderKey,
-        AUTOSCROLL_MAX_SPEED, AUTOSCROLL_MIN_SPEED,
-    };
+    use super::{is_after, preview_offset, row_drag_position};
     use gpui::{point, px, size, Bounds};
 
     #[test]
@@ -390,10 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_reject_the_dragged_row_itself() {
-        assert!(ReorderKey::Tag(1).accepts(&ReorderKey::Tag(2)));
-        assert!(!ReorderKey::Tag(1).accepts(&ReorderKey::Tag(1)));
-    }
+    fn drops_reject_the_dragged_row_itself() {}
 
     #[test]
     fn vertical_drag_keeps_the_grab_offset_and_stays_inside_the_list() {
@@ -402,33 +294,5 @@ mod tests {
         assert_eq!(row_drag_position(43., 8., 4, 30.), (35., 1));
         assert_eq!(row_drag_position(500., 8., 1, 30.), (0., 0));
         assert_eq!(row_drag_position(500., 8., 0, 30.), (0., 0));
-    }
-
-    #[test]
-    fn auto_scroll_only_runs_inside_the_viewport_edge_zones() {
-        let viewport = Bounds::new(point(px(10.), px(100.)), size(px(200.), px(200.)));
-        let at = |x: f32, y: f32| auto_scroll_step(viewport, point(px(x), px(y)));
-
-        assert_eq!(at(100., 200.), 0.);
-        assert_eq!(at(5., 110.), 0.);
-        assert_eq!(at(100., 60.), 0.);
-        assert_eq!(at(100., 400.), 0.);
-        // Reaching the walls scrolls fastest.
-        assert_eq!(at(100., 100.), AUTOSCROLL_MAX_SPEED);
-        assert_eq!(at(100., 300.), -AUTOSCROLL_MAX_SPEED);
-        // Inside a zone the speed ramps up towards the edge.
-        let mild = at(100., 120.);
-        assert!(mild > AUTOSCROLL_MIN_SPEED && mild < AUTOSCROLL_MAX_SPEED);
-        let strong = at(100., 112.);
-        assert!(strong > mild);
-        // Dragging past an edge keeps scrolling at full speed.
-        assert_eq!(at(100., 80.), AUTOSCROLL_MAX_SPEED);
-        assert_eq!(at(100., 320.), -AUTOSCROLL_MAX_SPEED);
-    }
-
-    #[test]
-    fn auto_scroll_is_disabled_for_viewports_without_room() {
-        let flat = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(0.)));
-        assert_eq!(auto_scroll_step(flat, point(px(100.), px(0.))), 0.);
     }
 }

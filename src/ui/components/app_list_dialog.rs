@@ -1,7 +1,5 @@
 //! Unified app-list popup dialog used by hotkey-blacklist, paste-shortcuts,
-//! and clipboard-app-blacklist settings.  Designed as a one-shot render
-//! (free function) following the same overlay pattern as
-//! `render_latest_hotkeys_popup_overlay`.
+//! and clipboard-app-blacklist settings.
 
 use crate::ui::font::fs;
 use std::rc::Rc;
