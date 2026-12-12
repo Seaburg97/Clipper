@@ -87,7 +87,7 @@ pub const FAVORITES_MIN_WIDTH: f32 = 320.0;
 pub const FAVORITES_MIN_HEIGHT: f32 = 240.0;
 
 pub fn default_favorites_quicker_action_id() -> String {
-    "93561708-9a09-4ae3-9bc9-bfcb09c24c0a".into()
+    "f49b12b3-1904-4871-9e08-0afacf737010".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
