@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "clippi"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "async-channel 2.5.0",
  "base64",

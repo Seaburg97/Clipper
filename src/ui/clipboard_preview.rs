@@ -37,7 +37,7 @@ fn render(
     width: Option<Pixels>,
 ) -> AnyElement {
     let mut preview = div()
-        .max_w(px(360.))
+        .max_w(px(620.))
         .when_some(width, |preview, width| preview.w(width))
         .flex()
         .flex_col()
@@ -60,7 +60,7 @@ fn render(
     {
         let image_width = (item.image_width as f32).max(1.);
         let image_height = (item.image_height as f32).max(1.);
-        let scale = (360. / image_width).min(260. / image_height).min(1.);
+        let scale = (600. / image_width).min(480. / image_height).min(1.);
         let dimensions = size(px(image_width * scale), px(image_height * scale));
         let image = if measuring {
             // Image loading needs a rendering view; layout-only measurement has none.
@@ -199,7 +199,7 @@ pub fn build(
         window,
         cx,
     );
-    let width = (measured.width + px(22.)).max(px(48.)).min(px(382.));
+    let width = (measured.width + px(22.)).max(px(48.)).min(px(642.));
     // Reflow at the actual popup width before measuring height. MaxContent alone
     // can report a single-line height even when the displayed text wraps.
     let content_width = width - px(22.);

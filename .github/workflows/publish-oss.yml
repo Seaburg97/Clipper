@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   publish:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.release.prerelease == false && github.event.release.draft == false) }}
+    if: ${{ (github.event.release.tag_name || inputs.tag) != 'v0.5.7' && (github.event_name == 'workflow_dispatch' || (github.event.release.prerelease == false && github.event.release.draft == false)) }}
     runs-on: ubuntu-22.04
     # Serialize automatic publications and manual backfills.
     # `queue: max` keeps every publication queued instead of letting a
