@@ -36,7 +36,26 @@ pub fn request_window(parameter: usize) {
 pub fn request_browser_url(action_id: &str) -> Result<(), String> {
     let action_id = uuid::Uuid::parse_str(action_id.trim())
         .map_err(|_| crate::core::i18n_keys::I18nKey::InvalidFavoritesQuickerActionId.text().to_owned())?;
-    let uri = format!("quicker:runaction:{action_id}?capture-url");
+    launch_quicker_uri(format!("quicker:runaction:{action_id}?capture-url"))
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_open_file(action_id: &str, path: &str) -> Result<(), String> {
+    let action_id = uuid::Uuid::parse_str(action_id.trim())
+        .map_err(|_| crate::core::i18n_keys::I18nKey::InvalidFavoritesQuickerActionId.text().to_owned())?;
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path.as_bytes());
+    let uri = format!("quicker:runaction:{action_id}?--open-file={encoded}");
+    let uri: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), uri.as_ptr(), std::ptr::null(), std::ptr::null(), windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL)
+    };
+    if result as isize <= 32 { return Err("无法启动 Quicker，请确认已安装 Quicker".into()); }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn launch_quicker_uri(uri: String) -> Result<(), String> {
     let uri: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
     let result = unsafe {
         windows_sys::Win32::UI::Shell::ShellExecuteW(

@@ -1966,17 +1966,10 @@ impl ClipboardListView {
             "batch_delete_transfer" => {
                 self.show_transfer_batch_delete_confirm(cx);
             }
-            "open_image_quicker" => {
-                if let Some(ref item) = self.context_menu_item {
-                    let path = self.state.read(cx).db.get_by_id(item.id).ok().flatten()
-                        .map(|item| item.image_path).unwrap_or_default();
-                    self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&path, None, cx));
-                }
-            }
             "open_image" => {
                 if let Some(ref item) = self.context_menu_item {
-                    let item_id = item.id;
-                    self.state.update(cx, |s, _cx| s.open_original_image(item_id));
+                    let path = self.state.read(cx).db.get_by_id(item.id).ok().flatten().map(|item| item.image_path).unwrap_or_default();
+                    self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&path, None, cx));
                 }
             }
             "paste_image_path" => {
@@ -2087,17 +2080,15 @@ impl ClipboardListView {
             "open_text_quicker" => {
                 if let Some(ref item) = self.context_menu_item {
                     let text = crate::services::clipboard_ops::plain_text_for_item(item);
-                    let _ = crate::services::clipboard_ops::write_text_to_clipboard(&text);
-                    let action_id = self.state.read(cx).settings.favorites_quicker_action_id.clone();
-                    let _ = crate::platform::launch::request_browser_url(&action_id);
+                    if !text.is_empty() {
+                        let path = std::env::temp_dir().join(format!("clippi-quicker-{}.txt", uuid::Uuid::new_v4()));
+                        if std::fs::write(&path, text.as_bytes()).is_ok() {
+                            self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&path.to_string_lossy(), None, cx));
+                        }
+                    }
                 }
             }
-            "open_text" => {
-                if let Some(ref item) = self.context_menu_item {
-                    let id = item.id;
-                    self.state.update(cx, |s, _cx| s.open_item_in_editor(id));
-                }
-            }
+
             _ => {}
         }
         self.hide_context_menu(cx);
@@ -2266,18 +2257,14 @@ impl ClipboardListView {
                     }
                 }
             }
-            "open_image_quicker" => {
+            "open_image" => {
                 if let Some(index) = self.hovered_index {
                     if let Some(item) = self.items.get(index) {
                         self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&item.image_path, None, cx));
                     }
                 }
             }
-            "open_image" => {
-                if let Some(index) = self.hovered_index {
-                    if let Some(item) = self.items.get(index) { self.state.update(cx, |s, _cx| s.open_original_image(item.id)); }
-                }
-            }
+
             "qr_action" => {
                 if let Some(index) = self.hovered_index {
                     if let Some(item) = self.items.get(index) {
@@ -2297,9 +2284,12 @@ impl ClipboardListView {
                 if let Some(index) = self.hovered_index {
                     if let Some(item) = self.items.get(index) {
                         let text = crate::services::clipboard_ops::plain_text_for_item(item);
-                        let _ = crate::services::clipboard_ops::write_text_to_clipboard(&text);
-                        let action_id = self.state.read(cx).settings.favorites_quicker_action_id.clone();
-                        let _ = crate::platform::launch::request_browser_url(&action_id);
+                        if !text.is_empty() {
+                            let path = std::env::temp_dir().join(format!("clippi-quicker-{}.txt", uuid::Uuid::new_v4()));
+                            if std::fs::write(&path, text.as_bytes()).is_ok() {
+                                self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&path.to_string_lossy(), None, cx));
+                            }
+                        }
                     }
                 }
             }

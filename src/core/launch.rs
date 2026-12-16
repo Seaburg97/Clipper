@@ -2,6 +2,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Resume,
+    OpenFile(String),
     Main,
     Station,
     Favorites,
@@ -15,6 +16,11 @@ impl Target {
     pub fn wire(&self) -> String {
         match self {
             Self::Resume => "CLIPPI/1 resume\n".into(),
+            Self::OpenFile(path) => {
+                use base64::Engine;
+                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path.as_bytes());
+                format!("CLIPPI/1 open-file {encoded}\n")
+            }
             Self::Main => "CLIPPI/1 main\n".into(),
             Self::Station => "CLIPPI/1 station\n".into(),
             Self::Favorites => "CLIPPI/1 favorites\n".into(),
@@ -68,6 +74,13 @@ fn parse_item(value: &str) -> Option<Target> {
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Target>, String> {
     for arg in args {
+        if let Some(encoded) = arg.strip_prefix("--open-file=") {
+            use base64::Engine;
+            let path = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).map_err(|_| "无效文件路径编码".to_string())?)
+                .map_err(|_| "无效文件路径编码".to_string())?;
+            if !std::path::Path::new(&path).is_absolute() { return Err("文件路径必须是绝对路径".into()); }
+            return Ok(Some(Target::OpenFile(path)));
+        }
         if arg == "--restart" || arg.starts_with("--restart-parent-pid=") {
             continue;
         }

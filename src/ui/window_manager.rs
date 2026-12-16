@@ -1051,6 +1051,7 @@ impl WindowManager {
     fn handle_launch_request(&mut self, target: crate::core::launch::Target, cx: &mut Context<Self>) {
         use crate::core::launch::Target;
         match target {
+            Target::OpenFile(path) => self.open_file_with_quicker(&path, None, cx),
             Target::Resume => self.show_and_focus(cx),
             Target::Main => self.apply_main_toggle_from(true, cx),
             Target::Station => self.show_file_station(cx),
@@ -3449,7 +3450,7 @@ impl WindowManager {
         let action_id = action_id
             .map(str::to_owned)
             .unwrap_or_else(|| self.state.read(cx).settings.favorites_quicker_action_id.clone());
-        if let Err(error) = crate::platform::launch::request_browser_url(&action_id) {
+        if let Err(error) = crate::platform::launch::request_open_file(&action_id, path) {
             log::warn!("Quicker open-file request failed: {error}");
             self.state.update(cx, |state, cx| {
                 state.show_warning_toast("无法调用 Quicker 打开文件");
