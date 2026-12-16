@@ -1511,7 +1511,6 @@ impl RenderOnce for ClipboardCard {
             && !transfer_file_data.transfer
             && !transfer_file_data.remote_hash.is_empty();
         let icon = type_icon(&item);
-        let has_qr = has_qr_code(&item);
         let show_source = show_source_app && !item.source_app_name.is_empty();
         let label = type_label(&item);
         let source_icon_path = if show_source {
@@ -2215,11 +2214,6 @@ impl RenderOnce for ClipboardCard {
                         if let Some(preview_img_path) =
                             preview_img_path.clone().filter(|_| !image_missing)
                         {
-                            let object_fit = if has_qr {
-                                ObjectFit::Contain
-                            } else {
-                                ObjectFit::Cover
-                            };
                             div()
                                 .relative()
                                 .flex_1()
@@ -2239,7 +2233,7 @@ impl RenderOnce for ClipboardCard {
                                         .w_full()
                                         .h_full()
                                         .rounded(sc(8.))
-                                        .object_fit(object_fit),
+                                        .object_fit(ObjectFit::Contain),
                                 )
                                 .child(
                                     // --- Rounded border overlay — masks sharp image corners ---

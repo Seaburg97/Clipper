@@ -2,7 +2,7 @@ param(
     [string]$FxcPath = $env:GPUI_FXC_PATH,
     [string]$TargetDir = '',
     [ValidateSet('local', 'release')]
-    [string]$Profile = 'local'
+    [string]$Profile = 'release'
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -23,13 +23,27 @@ if (-not $FxcPath) {
     $candidate = Join-Path $cacheRoot 'tools\fxc\fxc.exe'
     if (Test-Path -LiteralPath $candidate) { $FxcPath = $candidate }
 }
-$cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
+$projectCargoHome = Join-Path $cacheRoot 'cargo-home'
+$projectRustupHome = Join-Path $cacheRoot 'rustup-home'
+$cargo = Join-Path $projectCargoHome 'bin\cargo.exe'
+if (-not (Test-Path -LiteralPath $cargo)) {
+    $configuredCargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $cargo = Join-Path $configuredCargoHome 'bin\cargo.exe'
+}
 $mingw = Join-Path $env:USERPROFILE 'scoop\apps\mingw\current\bin'
 $savedPath = $env:Path
+$savedCargoHome = $env:CARGO_HOME
+$savedRustupHome = $env:RUSTUP_HOME
 $savedFxc = $env:GPUI_FXC_PATH
 $savedTemp = $env:TEMP
 $savedTmp = $env:TMP
 try {
+    if (Test-Path -LiteralPath (Join-Path $projectCargoHome 'bin\cargo.exe')) {
+        $env:CARGO_HOME = $projectCargoHome
+    }
+    if (Test-Path -LiteralPath (Join-Path $projectRustupHome 'settings.toml') -PathType Leaf) {
+        $env:RUSTUP_HOME = $projectRustupHome
+    }
     $tempDir = Join-Path $cacheRoot 'tmp'
     New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
     $env:TEMP = $tempDir
@@ -68,6 +82,8 @@ try {
     Get-Item -LiteralPath $executable | Select-Object FullName, Length
 } finally {
     $env:Path = $savedPath
+    $env:CARGO_HOME = $savedCargoHome
+    $env:RUSTUP_HOME = $savedRustupHome
     $env:GPUI_FXC_PATH = $savedFxc
     $env:TEMP = $savedTemp
     $env:TMP = $savedTmp

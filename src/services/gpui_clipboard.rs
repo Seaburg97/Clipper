@@ -199,9 +199,10 @@ impl GpuiClipboardService {
     /// effects — upserts, OCR/QR enqueueing, pruning — still run.
     pub fn poll_state(&mut self, state: &mut AppState, windows_visible: bool) -> bool {
         // --- ── Handle async OCR completion ── ---
-        let needs_reload = self.needs_refresh.swap(false, Ordering::SeqCst)
-            || state.needs_reload.swap(false, Ordering::SeqCst)
-            || crate::platform::clipboard::take_thumbnail_ready();
+        let analysis_ready = self.needs_refresh.swap(false, Ordering::SeqCst);
+        let reload_requested = state.needs_reload.swap(false, Ordering::SeqCst);
+        let thumbnail_ready = crate::platform::clipboard::take_thumbnail_ready();
+        let needs_reload = analysis_ready || reload_requested || thumbnail_ready;
 
         if self
             .shared

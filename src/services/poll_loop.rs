@@ -26,6 +26,11 @@ pub fn take_system_changed() -> bool {
 pub fn wake() {
     let _ = channel().0.try_send(());
 }
+/// Consume the one coalesced wake already covered by the upcoming dispatch.
+pub fn drain() {
+    let _ = channel().1.try_recv();
+}
+
 pub async fn wait(deadline: Option<Instant>) {
     let receive = pin!(channel().1.recv());
     if let Some(deadline) = deadline {

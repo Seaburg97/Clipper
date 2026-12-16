@@ -69,12 +69,12 @@ fn render(
                 .h(dimensions.height)
                 .into_any_element()
         } else {
-            img(super::clipboard_card::image_preview_path(item)
-                .unwrap_or_else(|| std::path::PathBuf::from(&item.image_path)))
-            .w(dimensions.width)
-            .h(dimensions.height)
-            .object_fit(ObjectFit::Contain)
-            .into_any_element()
+            // Load the source on hover so the popup has enough detail at high DPI.
+            img(std::path::PathBuf::from(&item.image_path))
+                .w(dimensions.width)
+                .h(dimensions.height)
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
         };
         preview = preview.child(image);
     } else if item.content_type == ContentType::File {

@@ -1006,7 +1006,7 @@ impl AppState {
     /// The type bar configuration is shared, so hiding a type must not leave
     /// either window filtering by a chip that is no longer reachable.
     pub fn deactivate_type_filter(&mut self, type_name: &str) {
-        if self.filters.is_type_active(type_name) {
+        if self.filters.is_type_active(Some(type_name)) {
             self.filters.remove_type(type_name);
         }
         self.selected_ids.clear();
@@ -1253,10 +1253,12 @@ impl AppState {
         }
     }
 
-    /// Toggle a content-type filter and reload visible items.
-    /// Each type filter is now independent (image/file are separate).
-    pub fn toggle_type_filter(&mut self, type_name: &str) {
-        self.filters.toggle_type(type_name);
+    /// Select a single content type, or show all types.
+    pub fn select_type_filter(&mut self, type_name: Option<&str>) {
+        if self.filters.is_type_active(type_name) {
+            return;
+        }
+        self.filters.select_type(type_name);
         self.selected_ids.clear();
         self.reload_items();
     }
@@ -4160,7 +4162,7 @@ mod tests {
         ] {
             state.db.upsert(&item).unwrap();
         }
-        state.filters.toggle_type("rich_text");
+        state.filters.select_type(Some("rich_text"));
         state.reload_items();
         assert_eq!(state.items.len(), 2);
     }
@@ -4351,7 +4353,7 @@ mod tests {
                 visible: true,
             },
         ];
-        state.filters.toggle_type("text");
+        state.filters.select_type(Some("text"));
         state.reorder_type_filter("text", "link", true);
         let entries = &state.settings.type_filter_config;
         assert_eq!(
@@ -4363,7 +4365,7 @@ mod tests {
         );
         assert!(!entries[0].visible);
         assert!(entries[2].visible);
-        assert!(state.filters.is_type_active("text"));
+        assert!(state.filters.is_type_active(Some("text")));
         let saved = entries.clone();
         state.reorder_type_filter("missing", "text", false);
         assert_eq!(state.settings.type_filter_config, saved);
@@ -4439,7 +4441,7 @@ mod tests {
         let (mut state, _) = test_state();
         insert_item_at_age(&mut state, 1, false, "普通记录", 1);
         let favorite = insert_item_at_age(&mut state, 2, true, "已收藏记录", 2);
-        state.filters.toggle_type("image");
+        state.filters.select_type(Some("image"));
         state.reload_quick_items();
         assert_eq!(
             state.quick_items().iter().map(|i| i.id).collect::<Vec<_>>(),
@@ -4645,10 +4647,10 @@ mod tests {
     #[test]
     fn favorites_beyond_old_stop_point_still_enter_results_when_enabled() {
         let (mut state, _dirty) = test_state();
+        state.settings.max_items = 0;
         state.settings.search_favorites_first = true;
-        // result_limit is 200 by default; the first 201 scanned candidates are
-        // regular matches, so the old path would stop before ever seeing the
-        // favorites. They are still within the 1000-row scan limit.
+        // The first 201 scanned candidates are regular matches. The
+        // favorites still fall inside the search scan limit.
         for i in 0..201 {
             insert_item_at_age(&mut state, 1000 + i, false, "needle", 10 + i);
         }
@@ -4669,6 +4671,7 @@ mod tests {
     #[test]
     fn favorites_beyond_stop_point_not_found_when_disabled() {
         let (mut state, _dirty) = test_state();
+        state.settings.max_items = 0;
         for i in 0..201 {
             insert_item_at_age(&mut state, 1000 + i, false, "needle", 10 + i);
         }
@@ -4684,6 +4687,7 @@ mod tests {
     #[test]
     fn favorite_bucket_fill_ends_scan_early_and_caps_result() {
         let (mut state, _dirty) = test_state();
+        state.settings.max_items = 0;
         state.settings.search_favorites_first = true;
         for i in 0..201 {
             insert_item_at_age(&mut state, 1000 + i, true, "needle", 10 + i);
@@ -4774,8 +4778,9 @@ mod tests {
     #[test]
     fn favorites_beyond_scan_limit_are_not_found() {
         let (mut state, _dirty) = test_state();
+        state.settings.max_items = 0;
         state.settings.search_favorites_first = true;
-        // scan_limit = 200 × 8 = 1600 for the default result limit of 200;
+        // With a configured limit of 200, the scan covers 200 × 8 = 1600 rows;
         // the favorite below sits outside that window and must not appear.
         for i in 0..1601 {
             insert_item_at_age(&mut state, 2000 + i, false, "needle", 10 + i);
@@ -4988,7 +4993,7 @@ mod tests {
         assert!(visible[0].id < 0);
         assert!(FileData::from_json(&visible[0].file_data).is_transfer());
 
-        state.toggle_type_filter("file");
+        state.select_type_filter(Some("file"));
         let visible_after_db_filter = state.visible_items();
         assert_eq!(visible_after_db_filter.len(), 1);
         assert!(visible_after_db_filter[0].id < 0);

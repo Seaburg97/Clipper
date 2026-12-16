@@ -272,7 +272,9 @@ impl RootView {
                 WindowManagerEvent::FileStatusChanged => {
                     let path_type_filter_active = {
                         let state = this.state.read(cx);
-                        state.filters.is_type_active("file") || state.filters.is_type_active("path")
+                        state.filters.is_type_active(None)
+                            || state.filters.is_type_active(Some("file"))
+                            || state.filters.is_type_active(Some("path"))
                     };
                     if path_type_filter_active {
                         this.state.update(cx, |state, _cx| state.reload_items());
@@ -508,6 +510,10 @@ impl RootView {
                         cx.notify();
                     }
                     TitlebarEvent::ToggleTransfer => this.toggle_transfer_panel(cx),
+                    TitlebarEvent::OpenFavorites => {
+                        this.filter_bar.update(cx, |bar, cx| bar.close_filter_config(cx));
+                        this.window_manager.update(cx, |wm, cx| wm.show_quick_window(cx));
+                    }
                 },
             ),
             cx.subscribe(

@@ -137,6 +137,7 @@ impl GpuiSyncService {
 
     pub fn set_sync_on_startup(&mut self, enabled: bool) {
         self.sync_on_startup = enabled;
+        crate::services::poll_loop::wake();
         if !enabled {
             for runtime in &mut self.backends {
                 runtime.startup_sync_pending = false;
@@ -144,7 +145,6 @@ impl GpuiSyncService {
         }
     }
 
-    #[cfg(test)]
     pub fn next_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
         let now_utc = chrono::Utc::now();
@@ -163,7 +163,7 @@ impl GpuiSyncService {
                                 .to_std()
                                 .unwrap_or_default()
                         })
-                        .unwrap_or_default();
+                        .unwrap_or(interval);
                     Some(now + interval.saturating_sub(elapsed))
                 } else {
                     None
@@ -195,7 +195,9 @@ impl GpuiSyncService {
         }
 
         for runtime in &mut self.backends {
-            if runtime.is_running.load(Ordering::Acquire) || runtime.config.backend_type == "webdav"
+            if !runtime.config.enabled
+                || runtime.is_running.load(Ordering::Acquire)
+                || runtime.config.backend_type == "webdav"
             {
                 continue;
             }

@@ -85,8 +85,8 @@ pub struct StationWindows {
 }
 
 // The circular icon has an antialiased alpha edge and its own brown background.
-fn ball_icon_image(flashing: bool, scale: f32) -> Arc<Image> {
-    type IconCache = std::collections::HashMap<(bool, u32), Arc<Image>>;
+fn ball_icon_image(flashing: bool, scale: f32) -> Arc<RenderImage> {
+    type IconCache = std::collections::HashMap<(bool, u32), Arc<RenderImage>>;
     static ICONS: OnceLock<std::sync::Mutex<IconCache>> = OnceLock::new();
     let diameter = (68. * scale).round().max(1.) as u32;
     let mut icons = ICONS.get_or_init(Default::default).lock().unwrap();
@@ -101,13 +101,13 @@ fn ball_icon_image(flashing: bool, scale: f32) -> Arc<Image> {
             // Prefilter at the physical display size so the GPU does not undersample the edge.
             let source =
                 image::load_from_memory(bytes).expect("embedded floating icon must decode");
-            let resized =
-                source.resize_exact(diameter, diameter, image::imageops::FilterType::Lanczos3);
-            let mut encoded = std::io::Cursor::new(Vec::new());
-            resized
-                .write_to(&mut encoded, image::ImageFormat::Png)
-                .expect("icon PNG encoding must succeed");
-            Arc::new(Image::from_bytes(ImageFormat::Png, encoded.into_inner()))
+            let mut pixels = source
+                .resize_exact(diameter, diameter, image::imageops::FilterType::Lanczos3)
+                .into_rgba8();
+            for pixel in pixels.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            Arc::new(RenderImage::new([image::Frame::new(pixels)]))
         })
         .clone()
 }
@@ -119,19 +119,19 @@ struct BallView {
     _flash_task: Option<Task<()>>,
 }
 impl BallView {
-    fn new(state: Entity<AppState>, shelf: Entity<FileShelf>, cx: &mut Context<Self>) -> Self {
+    fn new(state: Entity<AppState>, shelf: Entity<FileShelf>, window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(
             &shelf,
-            |this, _, _: &super::file_shelf::BallDropAdded, cx| {
+            move |this, _, _: &super::file_shelf::BallDropAdded, cx| {
                 this.flashing = true;
+                refresh_ball(window, cx);
                 this._flash_task = Some(cx.spawn(async move |weak, cx| {
                     Timer::after(Duration::from_millis(450)).await;
                     let _ = weak.update(cx, |this, cx| {
                         this.flashing = false;
-                        cx.notify();
+                        refresh_ball(window, cx);
                     });
                 }));
-                cx.notify();
             },
         );
         Self {
@@ -142,6 +142,14 @@ impl BallView {
         }
     }
 }
+fn refresh_ball(handle: AnyWindowHandle, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| {
+        window.refresh();
+        #[cfg(target_os = "windows")]
+        crate::platform::station_ball::repaint(native_handle(window));
+    });
+}
+
 impl Render for BallView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
@@ -515,6 +523,10 @@ impl Render for CopyToast {
 }
 
 impl StationWindows {
+    pub fn toast_deadline(&self, cx: &App) -> Option<Instant> {
+        self.toast_shown.then(|| self.toast.read(cx).entries.front().map(|entry| entry.expires)).flatten()
+    }
+
     pub fn has_visible_surface(&self) -> bool {
         self.visible || self.toast_shown
     }
@@ -735,12 +747,16 @@ impl StationWindows {
                 #[cfg(target_os = "windows")]
                 {
                     crate::platform::station_ball::configure(ball_hwnd, false);
+                    if let Err(error) = gpui::set_on_demand_paint(window) {
+                        log::warn!("could not enable on-demand ball repaint: {error}");
+                    }
                     registration =
                         station_drop::install(ball_hwnd, sender, drop_enabled.clone()).ok();
                 }
                 #[cfg(not(target_os = "windows"))]
                 drop(sender);
-                let view = cx.new(|cx| BallView::new(ball_state, shelf.clone(), cx));
+                let window_handle = window.window_handle();
+                let view = cx.new(|cx| BallView::new(ball_state, shelf.clone(), window_handle, cx));
                 ball_view = Some(view.clone());
                 cx.new(|cx| gpui_component::Root::new(view, window, cx))
             })
@@ -859,7 +875,7 @@ impl StationWindows {
         Some((position, area, scale, diameter))
     }
 
-    pub fn show(&mut self, cx: &mut App) {
+    pub fn show(&mut self, centered: bool, cx: &mut App) {
         if self.shelf_window.update(cx, |_, _, _| ()).is_err() {
             match Self::create_shelf(&self.state, &self.manager, cx) {
                 Ok((shelf, window, hwnd)) => {
@@ -868,8 +884,9 @@ impl StationWindows {
                     self.shelf_hwnd = hwnd;
                     let state = self.state.clone();
                     let shelf = self.shelf.clone();
+                    let window = self.ball_window;
                     self.ball_view.update(cx, |view, cx| {
-                        *view = BallView::new(state, shelf, cx);
+                        *view = BallView::new(state, shelf, window, cx);
                     });
                 }
                 Err(error) => { log::error!("reopen file station: {error}"); return; }
@@ -883,15 +900,14 @@ impl StationWindows {
         let handle = self.shelf_window;
         let shelf = self.shelf.clone();
         let hwnd = self.shelf_hwnd;
-        let (width, height, position) = {
+        let anchor = crate::platform::monitor::get_cursor_pos();
+        let (width, height) = {
             let state = self.state.read(cx);
-            let position = state.settings.file_station_position;
-            let (width, height) = station_size(
+            station_size(
                 state.settings.file_station_width,
                 state.settings.file_station_height,
-                position,
-            );
-            (width, height, position)
+                anchor,
+            )
         };
         self.shelf_show_task = Some(cx.spawn(async move |cx| {
             Timer::after(Duration::from_millis(1)).await;
@@ -900,7 +916,7 @@ impl StationWindows {
                 _window.resize(size(px(width), px(height)));
             }).is_err() { return; }
             #[cfg(target_os = "windows")]
-            crate::platform::station_ball::show_station(hwnd, width, height, position);
+            crate::platform::station_ball::show_station(hwnd, width, height, anchor, centered);
             let _ = handle.update(cx, |_, window, cx| {
                 window.refresh();
                 shelf.update(cx, |shelf, cx| shelf.focus(window, cx));
@@ -958,7 +974,7 @@ impl StationWindows {
                     }
                     cx.notify();
                 });
-                let _ = self.ball_window.update(cx, |_, window, _| window.refresh());
+                refresh_ball(self.ball_window, cx);
             }
             if let Some((x, y)) = native::take_position() {
                 self.visible = false;
@@ -1055,7 +1071,7 @@ impl StationWindows {
                     native::place(hwnd, position.0, position.1, diameter, diameter, true);
                 })
                 .detach();
-                let _ = self.ball_window.update(cx, |_, window, _| window.refresh());
+                refresh_ball(self.ball_window, cx);
                 self.drop_enabled
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 self.visible = true;

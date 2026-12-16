@@ -326,11 +326,11 @@ impl FilterBar {
     fn apply_type_filter(
         state: &Entity<AppState>,
         list_view: &Entity<ClipboardListView>,
-        type_name: &'static str,
+        type_name: Option<&'static str>,
         cx: &mut App,
     ) {
         let items = state.update(cx, |state, _cx| {
-            state.toggle_type_filter(type_name);
+            state.select_type_filter(type_name);
             state.visible_items()
         });
         list_view.update(cx, |list, cx| list.set_items(items, cx));
@@ -353,20 +353,19 @@ impl Render for FilterBar {
             f32::from(viewport.width) - PANEL_OFFSET_X - SEARCH_BAR_HORIZONTAL_PADDING
         };
         let visible_entries = visible_filter_types(&state_snapshot.settings.type_filter_config);
-        let active_types: Vec<bool> = visible_entries
-            .iter()
-            .map(|filter| state_snapshot.filters.is_type_active(filter.key))
-            .collect();
-        let visible_count = visible_entries.len() as f32;
+        let all_label = I18nKey::FilterAllLabel.text();
+        let choices = std::iter::once((None, "", all_label)).chain(
+            visible_entries.iter().map(|filter| (Some(filter.key), filter.icon, filter.label_key.text())),
+        );
+        let visible_count = (visible_entries.len() + 1) as f32;
         let type_toolbar_width = toolbar_width.max(0.);
         let text_gap_total = TYPE_FILTER_TEXT_GAP * (visible_count - 1.0).max(0.0);
         let type_slot_width =
             (type_toolbar_width - text_gap_total).max(0.0) / visible_count.max(1.0);
         // Measure the actual translated label in the selected font. Alt never
         // participates in this decision: labels and gaps stay stable on press.
-        let label_width = visible_entries
-            .iter()
-            .map(|filter| filter_label_width(filter.label_key.text(), window))
+        let label_width = choices.clone()
+            .map(|(_, _, label)| filter_label_width(label, window))
             .fold(0.0_f32, f32::max);
 
         let text_slot_width = f32::from(fs(12.)) + 2.0 + label_width + 10.0;
@@ -394,8 +393,7 @@ impl Render for FilterBar {
                         });
                     }
                 })
-                .when(!visible_entries.is_empty(), |toolbar| {
-                    toolbar.child(
+                .child(
                         div()
                             .flex()
                             .flex_row()
@@ -407,12 +405,9 @@ impl Render for FilterBar {
                             } else {
                                 px(TYPE_FILTER_TEXT_GAP)
                             })
-                            .children(visible_entries.iter().enumerate().map(
-                                |(index, filter_def)| {
-                                    let icon = filter_def.icon;
-                                    let label = filter_def.label_key.text();
-                                    let key = filter_def.key;
-                                    let is_active = active_types[index];
+                            .children(choices.enumerate().map(
+                                |(index, (key, icon, label))| {
+                                    let is_active = state_snapshot.filters.is_type_active(key);
                                     let filter_text = if is_active { accent } else { text_2 };
                                     let filter_weight = if is_active {
                                         FontWeight::BOLD
@@ -428,15 +423,15 @@ impl Render for FilterBar {
                                         .flex_shrink_0()
                                         .items_center()
                                         .gap(px(2.))
-                                        .child(
+                                        .when(key.is_some(), |group| group.child(
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(fs(12.))
                                                 .font_family("iconfont")
                                                 .text_color(filter_text)
-                                                .child(icon.to_string()),
-                                        )
-                                        .when(!icon_only, |group| {
+                                                .child(icon),
+                                        ))
+                                        .when(!icon_only || key.is_none(), |group| {
                                             group.child(
                                                 div()
                                                     .text_size(fs(11.))
@@ -479,11 +474,7 @@ impl Render for FilterBar {
                                     button.into_any_element()
                                 },
                             )),
-                    )
-                })
-                .when(visible_entries.is_empty(), |toolbar| {
-                    toolbar.child(div().flex_1())
-                });
+                );
         let measured_width = self.measured_width.clone();
         let owner = cx.entity().entity_id();
         div()

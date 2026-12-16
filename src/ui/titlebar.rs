@@ -41,6 +41,7 @@ pub(crate) fn titlebar_logo_image() -> Arc<Image> {
 pub enum TitlebarEvent {
     TogglePin,
     ToggleTransfer,
+    OpenFavorites,
     OpenSettings,
 }
 
@@ -98,6 +99,7 @@ impl Render for Titlebar {
         let hotkey_state = self.state.clone();
         let hotkey_list_view = self.list_view.clone();
         let transfer_titlebar = cx.entity().clone();
+        let favorites_titlebar = cx.entity().clone();
         let hotkey_titlebar = cx.entity().clone();
         let pin_titlebar = cx.entity().clone();
         let settings_titlebar = cx.entity().clone();
@@ -221,6 +223,27 @@ impl Render for Titlebar {
                             ),
                         )
                     })
+                    .child(
+                        titlebar_button("titlebar-favorites", theme)
+                            .tooltip(|window, cx| {
+                                Tooltip::element(|_, _| {
+                                    div().text_size(fs(10.)).child("收藏面板")
+                                })
+                                .build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                favorites_titlebar.update(cx, |_, cx| {
+                                    cx.emit(TitlebarEvent::OpenFavorites);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .text_size(fs(15.))
+                                    .font_family("iconfont")
+                                    .text_color(text_2)
+                                    .child("\u{e68d}"),
+                            ),
+                    )
                     // --- Pin button (28x28) ---
                     .child(
                         titlebar_button("titlebar-pin", theme)

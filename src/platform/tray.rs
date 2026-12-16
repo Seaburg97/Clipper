@@ -67,7 +67,6 @@ pub fn show_shared_menu(hwnd: isize, show_help: bool) {
                 for (command, label) in menu.commands.iter().skip(1).zip([
                     I18nKey::TraySettings.text(),
                     I18nKey::TrayRestart.text(),
-                    I18nKey::TrayQuit.text(),
                 ]) {
                     let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                     AppendMenuW(handle, MF_STRING, *command as usize, label.as_ptr());
@@ -75,6 +74,8 @@ pub fn show_shared_menu(hwnd: isize, show_help: bool) {
                 AppendMenuW(handle, MF_SEPARATOR, 0, std::ptr::null());
                 let label: Vec<u16> = "帮助\0".encode_utf16().collect();
                 AppendMenuW(handle, MF_STRING, HELP_ID, label.as_ptr());
+                let quit_label: Vec<u16> = I18nKey::TrayQuit.text().encode_utf16().chain(Some(0)).collect();
+                AppendMenuW(handle, MF_STRING, menu.commands[3] as usize, quit_label.as_ptr());
             }
             let mut point: POINT = std::mem::zeroed();
             if GetCursorPos(&mut point) == 0 {

@@ -38,7 +38,6 @@ pub fn connect_actions() -> async_channel::Receiver<NativeEvent> {
 pub fn send_event(event: NativeEvent) {
     if let Some(sender) = ACTIONS.get() {
         let _ = sender.try_send(event);
-        crate::services::poll_loop::wake();
     }
 }
 fn suppress_hidden_display_change(hwnd: HWND, message: u32) -> bool {
@@ -163,9 +162,18 @@ pub fn repaint(hwnd: isize) {
     }
 }
 pub fn position_station(hwnd: isize, width: f32, height: f32, position: Option<(i32, i32)>) {
+    place_station(hwnd, width, height, position, None);
+}
+
+fn place_station(
+    hwnd: isize, width: f32, height: f32, position: Option<(i32, i32)>, centered: Option<bool>,
+) {
+    use crate::platform::monitor;
     unsafe {
-        let scale =
-            (windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as HWND) as f32 / 96.).max(1.);
+        let scale = position.map_or_else(
+            || (windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as HWND) as f32 / 96.).max(1.),
+            |(x, y)| monitor::get_scale_factor(x, y),
+        );
         let (outer_width, outer_height, _, _) =
             crate::platform::quick_window::outer_size_for_client(
                 hwnd as HWND,
@@ -173,7 +181,18 @@ pub fn position_station(hwnd: isize, width: f32, height: f32, position: Option<(
                 (height * scale).round() as i32,
             );
         if let Some(bounds) = rect(hwnd) {
-            let (x, y) = position.unwrap_or((bounds.left, bounds.top));
+            let (mut x, mut y) = position.unwrap_or((bounds.left, bounds.top));
+            if let Some(centered) = centered {
+                if let Some(area) = monitor::get_monitor_work_area(x, y) {
+                    if centered {
+                        x = area.x + (area.width - outer_width) / 2;
+                        y = area.y + (area.height - outer_height) / 2;
+                    }
+                    (x, y) = crate::core::frontend::clamp_to_work_area(
+                        x, y, outer_width, outer_height, &area,
+                    );
+                }
+            }
             SetWindowPos(
                 hwnd as HWND,
                 HWND_TOPMOST,
@@ -187,8 +206,10 @@ pub fn position_station(hwnd: isize, width: f32, height: f32, position: Option<(
     }
 }
 
-pub fn show_station(hwnd: isize, width: f32, height: f32, position: Option<(i32, i32)>) {
-    position_station(hwnd, width, height, position);
+pub fn show_station(
+    hwnd: isize, width: f32, height: f32, anchor: Option<(i32, i32)>, centered: bool,
+) {
+    place_station(hwnd, width, height, anchor, Some(centered));
     unsafe {
         let hwnd = hwnd as HWND;
         // Show without activating, then make a single foreground request.

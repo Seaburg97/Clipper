@@ -495,6 +495,7 @@ define_i18n! {
     TransferProtocolUnsupported: "当前 Clippi 不支持此中转站协议版本",
 
     // ─── Search bar / Filters ───
+    FilterAllLabel:         "全部",
     FilterRtfLabel:         "富文本",
     FilterFilesLabel:       "文件",
     FilterLinksLabel:       "链接",

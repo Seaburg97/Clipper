@@ -452,6 +452,7 @@ pub struct WindowManager {
     state: Entity<AppState>,
     station_windows: Option<super::station_windows::StationWindows>,
     clipboard_service: GpuiClipboardService,
+    next_cleanup_check: Instant,
     sync_service: GpuiSyncService,
     transfer_service: GpuiTransferService,
 
@@ -679,6 +680,7 @@ impl WindowManager {
             state,
             station_windows: None,
             clipboard_service,
+            next_cleanup_check: Instant::now(),
             sync_service,
             transfer_service,
             tray,
@@ -804,6 +806,7 @@ impl WindowManager {
                                 wm.ball_centered_show = false;
                             }
                             NativeEvent::DisplayMetricsChanged => {
+                                crate::services::poll_loop::wake();
                                 let current = monitor::display_metrics_snapshot();
                                 let changed = current.as_ref().is_some_and(|current| {
                                     wm.display_metrics_snapshot.as_ref() != Some(current)
@@ -863,7 +866,10 @@ impl WindowManager {
                                     cx.notify();
                                 });
                             }
-                            NativeEvent::ForegroundChanged => wm.check_main_focus(cx),
+                            NativeEvent::ForegroundChanged => {
+                                wm.check_main_focus(cx);
+                                crate::services::poll_loop::wake();
+                            }
                             NativeEvent::MainGeometryChanged => wm.capture_window_geometry(cx),
                             NativeEvent::BallGeometry { hwnd, x, y, diameter } => {
                                 if let Some(windows) = &mut wm.station_windows {
@@ -880,7 +886,6 @@ impl WindowManager {
                             },
                             NativeEvent::PointerReleased => wm.quick_wait_for_mouse_release = false,
                         }
-                        crate::services::poll_loop::wake();
                     }).is_err() { break; }
                 }
             }).detach();
@@ -896,18 +901,27 @@ impl WindowManager {
         crate::platform::hotkey::install_event_wake();
         crate::platform::tray::install_event_wake();
         self._poll_task = Some(cx.spawn(async move |weak, cx| {
-            let mut next_tick = Instant::now()
-                + Duration::from_millis(crate::services::poll_loop::POLL_INTERVAL_MS);
+            let mut deadline = Some(Instant::now());
+            let mut next_dispatch = Instant::now();
             loop {
-                crate::services::poll_loop::wait(Some(next_tick)).await;
-                if Instant::now() < next_tick {
-                    continue;
+                crate::services::poll_loop::wait(deadline).await;
+                // A burst of OS events is one batch. Do not keep rescheduling
+                // this delay when new events arrive, or sustained input could
+                // starve a queued clipboard write.
+                let delay = next_dispatch.saturating_duration_since(Instant::now());
+                if !delay.is_zero() {
+                    Timer::after(delay).await;
                 }
-                if weak.update(cx, |wm, cx| wm.poll(cx)).is_err() {
-                    break;
-                }
-                next_tick = Instant::now()
+                crate::services::poll_loop::drain();
+                next_dispatch = Instant::now()
                     + Duration::from_millis(crate::services::poll_loop::POLL_INTERVAL_MS);
+                match weak.update(cx, |wm, cx| {
+                    wm.poll(cx);
+                    wm.next_poll_deadline(cx)
+                }) {
+                    Ok(next) => deadline = next,
+                    Err(_) => break,
+                }
             }
         }));
     }
@@ -1040,7 +1054,7 @@ impl WindowManager {
             Target::Resume => self.show_and_focus(cx),
             Target::Main => self.apply_main_toggle_from(true, cx),
             Target::Station => self.show_file_station(cx),
-            Target::Favorites => self.apply_favorites_toggle(cx),
+            Target::Favorites => self.apply_favorites_toggle_from(true, cx),
             Target::PastePlain => self.paste_plain_from_clipboard(cx),
             Target::ContinuousPaste => self.apply_continuous_paste(cx),
             Target::Item(id) => {
@@ -1058,6 +1072,40 @@ impl WindowManager {
                 }
             }
         }
+    }
+
+    fn next_poll_deadline(&self, cx: &App) -> Option<Instant> {
+        #[cfg(target_os = "windows")]
+        if crate::platform::station_drag::active() {
+            // The drag guard signals the dispatcher when the native drag ends.
+            return None;
+        }
+
+        let now = Instant::now();
+        let state = self.state.read(cx);
+        let interactive = self.visible || self.quick_visible || state.file_station_visible;
+        let interactive_tick = (!cfg!(target_os = "windows") || interactive)
+            .then(|| now + Duration::from_millis(crate::services::poll_loop::POLL_INTERVAL_MS));
+        let geometry = self.geometry_last_change.filter(|_| self.geometry_dirty).map(|last| {
+            (last + GEOMETRY_DEBOUNCE).max(self.geometry_next_retry.unwrap_or(last))
+        });
+        let toast = self.station_windows.as_ref().and_then(|windows| windows.toast_deadline(cx));
+        #[cfg(target_os = "windows")]
+        let display_restart = self.display_restart_at;
+        #[cfg(not(target_os = "windows"))]
+        let display_restart = None;
+
+        [
+            Some(self.next_cleanup_check),
+            interactive_tick,
+            self.sync_service.next_deadline(),
+            geometry,
+            toast,
+            display_restart,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -1146,10 +1194,11 @@ impl WindowManager {
         // --- 8. Cloud sync ---
         self.poll_sync(cx);
 
-        // --- 9. Auto-update ---
-
-        // --- 10. Periodic cache cleanup ---
-        self.poll_cleanup(cx);
+        let now = Instant::now();
+        if now >= self.next_cleanup_check {
+            self.next_cleanup_check = now + Duration::from_secs(60);
+            self.poll_cleanup(cx);
+        }
 
         self.poll_maintenance_result(cx);
         self.poll_cleanup_refresh(cx);
@@ -1819,8 +1868,12 @@ impl WindowManager {
     }
 
     fn apply_favorites_toggle(&mut self, cx: &mut Context<Self>) {
+        self.apply_favorites_toggle_from(false, cx);
+    }
+
+    fn apply_favorites_toggle_from(&mut self, from_action: bool, cx: &mut Context<Self>) {
         if !self.quick_visible {
-            self.show_quick_window(cx);
+            self.show_quick_window_from(from_action, cx);
         } else if !self.quick_suppress_until.is_some_and(|until| Instant::now() <= until) {
             self.dismiss_quick_window(cx);
         }
@@ -2403,6 +2456,9 @@ impl WindowManager {
             None => return,
         };
 
+        if action.is_some() {
+            crate::services::poll_loop::wake();
+        }
         match action {
             Some(TrayAction::BallHelp) => {
                 super::station_windows::show_ball_help(self.state.read(cx));
@@ -3257,13 +3313,15 @@ impl WindowManager {
 
     // --- Position calculation ---
 
-    fn calculate_position(&self) -> Option<(i32, i32)> {
+    fn calculate_position(&self, from_action: bool) -> Option<(i32, i32)> {
         let (win_w, win_h) = self.effective_window_size();
 
         // Tray-triggered opens always use "remember" position — the cursor
         // is near the tray at the screen edge and center/follow look awkward.
         let mode = if self.ball_centered_show {
             &PositionMode::Center
+        } else if from_action {
+            &PositionMode::FollowMouse
         } else if self.tray_triggered {
             &PositionMode::Remember
         } else {
@@ -3391,7 +3449,7 @@ impl WindowManager {
             self.hide_with_reason("file_station", cx);
         }
         if let Some(windows) = &mut self.station_windows {
-            windows.show(cx);
+            windows.show(self.ball_centered_show, cx);
         }
     }
 
@@ -3463,7 +3521,7 @@ impl WindowManager {
         if was_already_visible {
             #[cfg(target_os = "windows")]
             if self.ball_centered_show {
-                let position = self.calculate_position();
+                let position = self.calculate_position(from_action);
                 let hwnd = self.hwnd;
                 cx.spawn(async move |_, _| {
                     Timer::after(Duration::from_millis(1)).await;
@@ -3533,7 +3591,7 @@ impl WindowManager {
         #[cfg(target_os = "windows")]
         {
             let hwnd = self.hwnd;
-            let position = self.calculate_position();
+            let position = self.calculate_position(from_action);
             self.main_show_pending = true;
             self._main_show_task = Some(cx.spawn(async move |weak_self, cx| {
                 // Yield until the WindowManager update that handled the hotkey
@@ -3666,7 +3724,7 @@ impl WindowManager {
                 // move has to happen outside the app borrow this update holds
                 // (see `position_ns_window`), and deferring both steps together
                 // keeps the window from appearing at the stale position first.
-                let position = self.calculate_position();
+                let position = self.calculate_position(from_action);
                 let ns_window = self.ns_window;
                 self.main_show_pending = true;
                 self._main_show_task = Some(cx.spawn(async move |weak_self, cx| {
@@ -4032,7 +4090,11 @@ impl WindowManager {
         );
     }
 
-    fn show_quick_window(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn show_quick_window(&mut self, cx: &mut Context<Self>) {
+        self.show_quick_window_from(false, cx);
+    }
+
+    fn show_quick_window_from(&mut self, from_action: bool, cx: &mut Context<Self>) {
         crate::services::poll_loop::wake();
         #[cfg(target_os = "windows")]
         crate::platform::focus_restore::cancel();
@@ -4114,7 +4176,7 @@ impl WindowManager {
         // from a fresh monitor snapshot; when no remaining monitor yields a
         // valid target the quick window stays hidden (04-spec §4 — never
         // (0,0)). macOS uses the same work-area fallback in logical points.
-        let Some((x, y)) = self.calculate_quick_position(quick_w, quick_h).or_else(|| {
+        let Some((x, y)) = self.calculate_quick_position(quick_w, quick_h, from_action).or_else(|| {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
                 self.quick_position_c3_fallback(quick_w, quick_h)
@@ -4474,7 +4536,7 @@ impl WindowManager {
         }
     }
 
-    fn calculate_quick_position(&self, quick_w: f32, quick_h: f32) -> Option<(i32, i32)> {
+    fn calculate_quick_position(&self, quick_w: f32, quick_h: f32, from_action: bool) -> Option<(i32, i32)> {
         if self.ball_centered_show {
             let (x, y) = monitor::get_cursor_pos()?;
             let scale = monitor::get_scale_factor(x, y);
@@ -4482,7 +4544,10 @@ impl WindowManager {
         }
 
         // ── Path A/B/C: caret anchor (Win32 or UIA) ──
-        if let Some(anchor) = crate::platform::text_input::get_text_input_anchor() {
+        if let Some(anchor) = (!from_action)
+            .then(crate::platform::text_input::get_text_input_anchor)
+            .flatten()
+        {
             let scale = monitor::get_scale_factor(anchor.x, anchor.y);
             let win_w = (quick_w * scale) as i32;
             let win_h = (quick_h * scale) as i32;
@@ -5034,7 +5099,7 @@ impl WindowManager {
                     // ever observing an in-flight 1×1 restore as a normal
                     // visible window.
                     wm.main_compacted_state = None;
-                    Some((wm.calculate_position(), wm.ns_window))
+                    Some((wm.calculate_position(false), wm.ns_window))
                 })
                 .ok()
                 .flatten();

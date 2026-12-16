@@ -519,14 +519,15 @@ impl ImagePersistWorker {
             // Publish completion under the same pair of locks used by
             // poll_state(), so a snapshot cannot contain both placeholder and
             // ready item (or neither of them).
-            let mut placeholders = job.pending_images.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ready = job.pending.lock().unwrap_or_else(|e| e.into_inner());
-            placeholders.retain(|p| p.raw_hash != job.captured.raw_hash);
-            crate::services::poll_loop::wake();
-            if let Some(item) = result {
-                ready.push(item);
-                crate::services::poll_loop::wake();
+            {
+                let mut placeholders = job.pending_images.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ready = job.pending.lock().unwrap_or_else(|e| e.into_inner());
+                placeholders.retain(|p| p.raw_hash != job.captured.raw_hash);
+                if let Some(item) = result {
+                    ready.push(item);
+                }
             }
+            crate::services::poll_loop::wake();
         });
         Self { queue }
     }

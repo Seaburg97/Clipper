@@ -231,6 +231,7 @@ fn publish_favicon(path: &std::path::Path, body: &[u8]) -> Option<String> {
     }
 
     FAVICON_READY.store(true, Ordering::SeqCst);
+    crate::services::poll_loop::wake();
     Some(path.to_string_lossy().to_string())
 }
 

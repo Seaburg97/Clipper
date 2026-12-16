@@ -103,4 +103,5 @@ inherits = "release"
 lto = "thin"
 
 [patch.crates-io]
+gpui = { path = 'vendor/gpui' }
 stacksafe-macro = { path = 'vendor/stacksafe-macro' }

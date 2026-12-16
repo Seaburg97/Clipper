@@ -32,8 +32,8 @@ pub use crate::core::search::split_keyword_terms;
 /// All active dimensions combine with AND logic.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipboardFilters {
-    /// Content type filter: empty = all types, non-empty = any of these types
-    type_filters: Vec<String>,
+    /// None means all types; otherwise exactly one type is selected.
+    content_type: Option<String>,
     /// None means all sources; otherwise exactly one application is selected.
     source_app: Option<String>,
     /// Keyword search: None = no filter, Some = LIKE %keyword% on searchable_text
@@ -69,16 +69,14 @@ impl ClipboardFilters {
         self.source_app = None;
     }
 
-    /// Toggle a content type filter on/off
-    pub fn toggle_type(&mut self, type_name: &str) {
-        if let Some(pos) = self.type_filters.iter().position(|t| t == type_name) {
-            self.type_filters.remove(pos);
-        } else {
-            self.type_filters.push(type_name.to_string());
-        }
+    pub fn select_type(&mut self, type_name: Option<&str>) {
+        self.content_type = type_name.map(str::to_owned);
     }
+
     pub fn remove_type(&mut self, type_name: &str) {
-        self.type_filters.retain(|t| t != type_name);
+        if self.is_type_active(Some(type_name)) {
+            self.select_type(None);
+        }
     }
 
     /// Set keyword search filter
@@ -107,8 +105,8 @@ impl ClipboardFilters {
     }
 
     /// Check if a specific type filter is active
-    pub fn is_type_active(&self, type_name: &str) -> bool {
-        self.type_filters.is_empty() || self.type_filters.iter().any(|t| t == type_name)
+    pub fn is_type_active(&self, type_name: Option<&str>) -> bool {
+        self.content_type.as_deref() == type_name
     }
 
     /// Check if favorites filter is active
@@ -155,49 +153,21 @@ impl ClipboardFilters {
             conditions.push("custom_hotkey <> ''".to_string());
         }
 
-        // Tag filter — OR: item has any selected tag; AND: item has all selected tags
-        // --- Type filter — each key maps to a specific DB predicate ---
-        // Keys "link", "path", "color", "contact" filter on meta_type;
-        // others filter on content_type (with plain_text excluding sub-types).
-        if !self.type_filters.is_empty() {
-            let mut type_conditions: Vec<String> = Vec::new();
-            for t in &self.type_filters {
-                match t.as_str() {
-                    "plain_text" | "rich_text" => {
-                        let excluded = SUBTYPE_EXCLUDE_FROM_PLAIN_TEXT
-                            .iter()
-                            .map(|s| format!("'{}'", s))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        type_conditions.push(format!(
-                            "(content_type = 'rich_text' OR (content_type = 'plain_text' AND meta_type NOT IN ({})))",
-                            excluded
-                        ));
-                    }
-                    "image" => {
-                        type_conditions.push("content_type = 'image'".to_string());
-                    }
-                    "file" => {
-                        type_conditions.push("content_type = 'file'".to_string());
-                    }
-                    "link" => {
-                        type_conditions.push("meta_type = 'link'".to_string());
-                    }
-                    "path" => {
-                        type_conditions.push("meta_type = 'path'".to_string());
-                    }
-                    "color" => {
-                        type_conditions.push("meta_type = 'color'".to_string());
-                    }
-                    "contact" => {
-                        type_conditions.push("meta_type IN ('email','phone','secret')".to_string());
-                    }
-                    _ => {} // ignore unknown keys (e.g. from older configs)
-                }
+        match self.content_type.as_deref() {
+            Some("rich_text" | "plain_text") => {
+                let excluded = SUBTYPE_EXCLUDE_FROM_PLAIN_TEXT
+                    .iter()
+                    .map(|s| format!("'{s}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conditions.push(format!(
+                    "(content_type = 'rich_text' OR (content_type = 'plain_text' AND meta_type NOT IN ({excluded})))"
+                ));
             }
-            if !type_conditions.is_empty() {
-                conditions.push(format!("({})", type_conditions.join(" OR ")));
-            }
+            Some(key @ ("image" | "file")) => conditions.push(format!("content_type = '{key}'")),
+            Some(key @ ("link" | "path" | "color")) => conditions.push(format!("meta_type = '{key}'")),
+            Some("contact") => conditions.push("meta_type IN ('email','phone','secret')".into()),
+            _ => {}
         }
 
         // Keyword matching is handled in AppState after DB loading so pinyin,
@@ -231,25 +201,19 @@ pub(crate) fn matches_type(item: &crate::core::types::ClipboardItem, key: &str) 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn all_types_are_active_until_an_explicit_subset_is_chosen() {
-        let mut filters = super::ClipboardFilters::default();
-        assert!(super::BUILTIN_TYPE_KEYS
-            .iter()
-            .all(|key| filters.is_type_active(key)));
+    fn selecting_a_type_replaces_the_previous_type() {
+        let mut filters = ClipboardFilters::default();
+        assert!(filters.is_type_active(None));
         assert!(filters.db_where().0.is_empty());
-        filters.toggle_type("image");
-        filters.toggle_type("file");
-        assert!(filters.is_type_active("image"));
-        assert!(filters.is_type_active("file"));
-        assert!(!filters.is_type_active("plain_text"));
-        let sql = filters.db_where().0;
-        assert!(sql.contains(" OR "));
-        assert!(!sql.contains("content_type = 'plain_text'"));
-        filters.toggle_type("image");
-        filters.toggle_type("file");
-        assert!(super::BUILTIN_TYPE_KEYS
-            .iter()
-            .all(|key| filters.is_type_active(key)));
+        filters.select_type(Some("image"));
+        filters.select_type(Some("file"));
+        filters.select_type(Some("file"));
+        assert!(!filters.is_type_active(Some("image")));
+        assert!(filters.is_type_active(Some("file")));
+        assert_eq!(filters.db_where().0, "WHERE content_type = 'file'");
+        filters.select_type(None);
+        assert!(filters.is_type_active(None));
+        assert!(filters.db_where().0.is_empty());
     }
     use super::ClipboardFilters;
     use crate::core::search::split_keyword_terms;
@@ -285,7 +249,7 @@ mod tests {
     #[test]
     fn contact_filter_includes_secret_items() {
         let mut filters = ClipboardFilters::default();
-        filters.toggle_type("contact");
+        filters.select_type(Some("contact"));
 
         let (where_sql, params) = filters.db_where();
         assert!(where_sql.contains("meta_type IN ('email','phone','secret')"));
@@ -295,7 +259,7 @@ mod tests {
     #[test]
     fn plain_text_filter_excludes_secret_items() {
         let mut filters = ClipboardFilters::default();
-        filters.toggle_type("plain_text");
+        filters.select_type(Some("plain_text"));
 
         let (where_sql, params) = filters.db_where();
         assert!(where_sql.contains("'secret'"));
@@ -305,7 +269,7 @@ mod tests {
 
     fn file_filter_only_matches_clipboard_file_items() {
         let mut filters = ClipboardFilters::default();
-        filters.toggle_type("file");
+        filters.select_type(Some("file"));
 
         let (where_sql, params) = filters.db_where();
         assert!(where_sql.contains("content_type = 'file'"));
@@ -316,7 +280,7 @@ mod tests {
     #[test]
     fn path_filter_matches_all_path_text_items() {
         let mut filters = ClipboardFilters::default();
-        filters.toggle_type("path");
+        filters.select_type(Some("path"));
 
         let (where_sql, params) = filters.db_where();
         assert!(where_sql.contains("meta_type = 'path'"));
