@@ -262,7 +262,7 @@ impl ContextMenu {
         if ctx.is_image {
             items.push(RawMenuItem {
                 label: I18nKey::CtxOpenImage.text().into(),
-                action: "open_image".into(),
+                action: "open_image_quicker".into(),
                 icon: OPEN_ICON.into(),
                 danger: false,
                 fav: false,
@@ -341,7 +341,7 @@ impl ContextMenu {
         if ctx.opens_in_editor {
             items.push(RawMenuItem {
                 label: I18nKey::CtxOpenText.text().into(),
-                action: "open_text".into(),
+                action: "open_text_quicker".into(),
                 icon: OPEN_ICON.into(),
                 danger: false,
                 fav: false,

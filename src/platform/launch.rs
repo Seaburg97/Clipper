@@ -34,25 +34,17 @@ pub fn request_window(parameter: usize) {
 
 #[cfg(target_os = "windows")]
 pub fn request_browser_url(action_id: &str) -> Result<(), String> {
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-
     let action_id = uuid::Uuid::parse_str(action_id.trim())
         .map_err(|_| crate::core::i18n_keys::I18nKey::InvalidFavoritesQuickerActionId.text().to_owned())?;
     let uri = format!("quicker:runaction:{action_id}?capture-url");
     let uri: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
     let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            uri.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(), std::ptr::null(), uri.as_ptr(), std::ptr::null(), std::ptr::null(),
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         )
     };
-    if result as isize <= 32 {
-        return Err("无法启动 Quicker，请确认已安装 Quicker".into());
-    }
+    if result as isize <= 32 { return Err("无法启动 Quicker，请确认已安装 Quicker".into()); }
     Ok(())
 }
 

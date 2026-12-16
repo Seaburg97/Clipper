@@ -274,7 +274,7 @@ impl SettingsPanel {
                 let config_backends: Vec<BackendStatus> = sync
                     .backends
                     .iter()
-                    .filter(|b| b.config.backend_type == "local_folder" || b.config.backend_type == "webdav")
+                    .filter(|b| matches!(b.config.backend_type.as_str(), "local_folder" | "webdav"))
                     .cloned()
                     .collect();
 

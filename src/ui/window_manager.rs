@@ -3436,6 +3436,28 @@ impl WindowManager {
         self.station_windows = Some(windows);
     }
 
+    pub fn open_file_with_quicker(&mut self, path: &str, action_id: Option<&str>, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "windows"))]
+        { let _ = (path, action_id, cx); return; }
+        if !std::path::Path::new(path).exists() {
+            self.state.update(cx, |state, cx| {
+                state.show_warning_toast("图片文件不存在或已被移动");
+                cx.notify();
+            });
+            return;
+        }
+        let action_id = action_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.state.read(cx).settings.favorites_quicker_action_id.clone());
+        if let Err(error) = crate::platform::launch::request_browser_url(&action_id) {
+            log::warn!("Quicker open-file request failed: {error}");
+            self.state.update(cx, |state, cx| {
+                state.show_warning_toast("无法调用 Quicker 打开文件");
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn accept_station_drop(&mut self, payload: crate::platform::station_drop::Payload, cx: &mut Context<Self>) {
         if let Some(windows) = &mut self.station_windows { windows.accept_drop(payload, cx); }
     }
