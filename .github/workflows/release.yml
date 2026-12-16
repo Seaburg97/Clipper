@@ -167,6 +167,7 @@ jobs:
           STAGING="target/nsis-staging"
           mkdir -p "$STAGING"
           cp "$BIN" "$STAGING/"
+          cp "$BIN" target/distrib/Clippi.exe
           cp "assets/LOGO_notext.ico" "$STAGING/app.ico"
           cp "LICENSE" "$STAGING/LICENSE.txt"
           # Convert to Windows-style path for makensis
@@ -290,6 +291,7 @@ jobs:
             ${{ env.BUILD_MANIFEST_NAME }}
             target/distrib/*.dmg
             target/distrib/*.dmg.sha256
+            target/distrib/Clippi.exe
             target/distrib/*_x64-setup.exe
             target/distrib/*_x64-setup.exe.sha256
 

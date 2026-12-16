@@ -1969,7 +1969,12 @@ impl ClipboardListView {
             "open_image" => {
                 if let Some(ref item) = self.context_menu_item {
                     let path = self.state.read(cx).db.get_by_id(item.id).ok().flatten().map(|item| item.image_path).unwrap_or_default();
-                    self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&path, None, cx));
+                    let path = std::path::PathBuf::from(path);
+                    std::thread::spawn(move || {
+                        if let Err(error) = crate::platform::file_shelf::open(&path) {
+                            log::warn!("Failed to open image with default application: {error}");
+                        }
+                    });
                 }
             }
             "paste_image_path" => {
@@ -2077,13 +2082,17 @@ impl ClipboardListView {
                     self.state.update(cx, |s, _cx| s.open_item_location(id));
                 }
             }
-            "open_text_quicker" => {
+            "open_text" => {
                 if let Some(ref item) = self.context_menu_item {
                     let text = crate::services::clipboard_ops::plain_text_for_item(item);
                     if !text.is_empty() {
-                        let path = std::env::temp_dir().join(format!("clippi-quicker-{}.txt", uuid::Uuid::new_v4()));
+                        let path = std::env::temp_dir().join(format!("clippi-{}.txt", uuid::Uuid::new_v4()));
                         if std::fs::write(&path, text.as_bytes()).is_ok() {
-                            self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&path.to_string_lossy(), None, cx));
+                            std::thread::spawn(move || {
+                                if let Err(error) = crate::platform::file_shelf::open(&path) {
+                                    log::warn!("Failed to open text with default application: {error}");
+                                }
+                            });
                         }
                     }
                 }
@@ -2260,7 +2269,12 @@ impl ClipboardListView {
             "open_image" => {
                 if let Some(index) = self.hovered_index {
                     if let Some(item) = self.items.get(index) {
-                        self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&item.image_path, None, cx));
+                        let path = std::path::PathBuf::from(&item.image_path);
+                        std::thread::spawn(move || {
+                            if let Err(error) = crate::platform::file_shelf::open(&path) {
+                                log::warn!("Failed to open image with default application: {error}");
+                            }
+                        });
                     }
                 }
             }
@@ -2280,24 +2294,24 @@ impl ClipboardListView {
                     }
                 }
             }
-            "open_text_quicker" => {
+            "open_text" => {
                 if let Some(index) = self.hovered_index {
                     if let Some(item) = self.items.get(index) {
                         let text = crate::services::clipboard_ops::plain_text_for_item(item);
                         if !text.is_empty() {
-                            let path = std::env::temp_dir().join(format!("clippi-quicker-{}.txt", uuid::Uuid::new_v4()));
+                            let path = std::env::temp_dir().join(format!("clippi-{}.txt", uuid::Uuid::new_v4()));
                             if std::fs::write(&path, text.as_bytes()).is_ok() {
-                                self.window_manager.update(cx, |wm, cx| wm.open_file_with_quicker(&path.to_string_lossy(), None, cx));
+                                std::thread::spawn(move || {
+                                    if let Err(error) = crate::platform::file_shelf::open(&path) {
+                                        log::warn!("Failed to open text with default application: {error}");
+                                    }
+                                });
                             }
                         }
                     }
                 }
             }
-            "open_text" => {
-                if let Some(index) = self.hovered_index {
-                    if let Some(item) = self.items.get(index) { self.state.update(cx, |s, _cx| s.open_item_in_editor(item.id)); }
-                }
-            }
+
             // --- Edit panel migration is tracked separately. ---
             "edit" => {
                 if let Some(index) = self.hovered_index {
